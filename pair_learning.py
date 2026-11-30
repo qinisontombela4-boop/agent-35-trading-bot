@@ -27,19 +27,26 @@ RESUME_AVG = -0.10          # a paused pair resumes only once its average is bac
 PB_PROVEN_AVG = 0.05
 LIVE_WINDOW = 60            # only the latest 60 live results count (markets change)
 
-# {symbol: {kind: (backtest trades, average net R)}} - from the 8-pair MT5 backtests, Mar-Nov 2026
+# {symbol: {kind: (backtest trades, average net R)}} - rebuilt 30 Nov 2026 from ALL backtests of the current engine:
+#   CONT = regular mode, pullbacks off (11 pairs Mar-Nov 2026; XAUUSD, USDJPY, USDCAD, EURJPY, EURGBP over 12 months Dec 2025-Nov 2026)
+#   PB   = pullbacks with the target within 4R (the engine's PULLBACK_MAX_R); only XAUUSD, BTCUSD, SPX500, USDZAR averaged > 0 (and only gold/BTC/SPX/ZAR have 20+ trades), so only they pass the PB gate
+#   SCALP = older scalp tests (scalp is locked in the app)
 PRIORS = {
-    "EURUSD": {"CONT": (40, 0.20), "PB": (83, -0.48), "SCALP": (4, 0.43)},
-    "XAUUSD": {"CONT": (30, 0.70), "PB": (91, 0.08), "SCALP": (66, -0.03)},
-    "NAS100": {"CONT": (34, 0.26), "PB": (97, -0.34)},
-    "BTCUSD": {"CONT": (75, 0.07), "PB": (105, -0.20), "SCALP": (41, -0.29)},
-    "USDCHF": {"CONT": (32, -0.21), "PB": (96, -0.13)},
-    "ETHUSD": {"CONT": (14, -0.16), "PB": (83, -0.48)},
-    "US30":   {"CONT": (42, 0.09), "PB": (84, -0.04), "SCALP": (83, 0.02)},
-    "USOIL":  {"CONT": (26, 0.07), "PB": (94, -0.33), "SCALP": (54, -0.11)},
-    "USDZAR": {"CONT": (38, -0.54), "SCALP": (2, -1.08)},
-    "SPX500": {"CONT": (39, 0.25), "SCALP": (9, -0.73)},
-    "GBPUSD": {"CONT": (5, 0.11)},   # only ~7 weeks of data: too few trades to judge, so the bot treats it as "learning"
+    "EURUSD": {"CONT": (40, 0.2), "PB": (50, -0.15), "SCALP": (4, 0.43)},
+    "GBPUSD": {"CONT": (5, 0.11), "PB": (11, 0.28)},
+    "USDJPY": {"CONT": (48, -0.08), "PB": (62, -0.04)},
+    "USDCHF": {"CONT": (32, -0.21), "PB": (65, -0.21)},
+    "USDCAD": {"CONT": (42, -0.49), "PB": (59, -0.48)},
+    "EURJPY": {"CONT": (57, -0.01), "PB": (54, 0.03)},
+    "EURGBP": {"CONT": (28, -0.71), "PB": (48, -0.24)},
+    "USDZAR": {"CONT": (38, -0.54), "PB": (44, 0.09), "SCALP": (2, -1.08)},
+    "XAUUSD": {"CONT": (35, 0.78), "PB": (57, 0.1), "SCALP": (66, -0.03)},
+    "USOIL": {"CONT": (26, 0.07), "PB": (43, -0.04), "SCALP": (54, -0.11)},
+    "NAS100": {"CONT": (35, 0.25), "PB": (37, -0.05)},
+    "SPX500": {"CONT": (39, 0.25), "PB": (55, 0.1), "SCALP": (9, -0.73)},
+    "US30": {"CONT": (44, 0.06), "PB": (51, -0.19), "SCALP": (83, 0.02)},
+    "BTCUSD": {"CONT": (75, 0.07), "PB": (52, 0.2), "SCALP": (41, -0.29)},
+    "ETHUSD": {"CONT": (14, -0.16), "PB": (17, 0.07)},
 }
 PRIOR_ALIASES = {"XTIUSD": "USOIL"}
 
@@ -205,6 +212,8 @@ def gate(stats, symbol, kind, score):
     """(allowed, reason_or_label). reason is a user-facing sentence when blocked; a short tag when allowed (may be '')."""
     ev = evaluate(stats, symbol, kind)
     names = {"CONT": "regular", "PB": "pullback", "SCALP": "scalp"}
+    if kind == "PB" and ev["allowed"] and evaluate(stats, symbol, "CONT")["status"] == "paused":
+        return False, f"pullback trades on {symbol} wait until its regular signals recover (they are paused)"
     if not ev["allowed"]:
         if kind == "PB":
             return False, (f"pullback trades on {symbol} are not proven yet (bot's record {ev['avg']:+.2f}R over {ev['n']} trades)")
