@@ -149,7 +149,10 @@ SCALP_LOCKED = True   # scalp mode is locked while it is being tested (set False
 MAX_TRACKED = 6  # now PER-USER: how many taken/tracked trades one user can have open at once
 MAX_SIGNALS_PER_DAY = 20  # PER-USER cap, resets via /cron/daily-reset or the date rollover
 TRADE_EXPIRY_HOURS = {"scalp": 6, "regular": 168}  # per-mode max time a TAKEN trade can sit unresolved
-PENDING_EXPIRY_HOURS = 3  # how long an un-actioned (not yet TOOK/SKIP'd) signal stays valid
+TOOK_WINDOW_MINUTES = 15   # a signal can only be TAKEN within this long after it was sent (after that the market has moved - too late)
+PENDING_EXPIRY_HOURS = TOOK_WINDOW_MINUTES / 60.0   # cron clean-up of un-actioned signals (the TOOK button itself enforces the window instantly)
+LATE_TOOK_MIN_REWARD = 0.75   # refuse a late TOOK if, from the live price, the reward is under 0.75x the risk (the move already happened)
+LATE_TOOK_MIN_STOP_FRAC = 0.5  # ...or if price already travelled over half the way to the stop (entry would be right next to the stop)
 
 AUTH_FILE = os.path.join(BASE_DIR, "auth_users.json")
 USERS_FILE = os.path.join(BASE_DIR, "users_data.json")
@@ -357,7 +360,7 @@ def maybe_send_pause_notice(email, chat_id, why):
 
 def get_user_settings(email):
     settings = load_json(SETTINGS_FILE, dict)
-    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":False,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT}
+    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":False,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False}
     s = settings.get(email, default)
     for k,v in default.items():
         if k not in s: s[k]=v
@@ -581,6 +584,10 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
     sl, tp, sl_dist, tp_dist, risk_amt, lev_info = build_trade_plan(symbol, r, user_settings)
     # A setup whose smallest lot (0.01) risks more than the user's limit is NO LONGER dropped: it is sent with a loud warning that shows the real
     # % at risk (see build_trade_plan), and the user decides (TOOK / SKIP).
+    if lev_info.get('over_risk') and not is_test and not user_settings.get("allow_over_risk", False):
+        # This trade would risk MORE than the user's risk % (even the smallest lot is too big for the stop) and they have not opted in to those.
+        maybe_send_toowide_notice(email, chat_id, symbol, lev_info.get("actual_risk_pct"), acc, curr_sym, risk_percent)
+        return False, {"error": f"skipped: would risk {lev_info.get('actual_risk_pct')}% (your setting is {risk_percent}%) - 'Trades bigger than my risk' is off", "over_risk": True}
     if lev_info.get('structural'): lot = lev_info['effective_lot']; rr = lev_info.get('rr', rr)
 
     signal_id = generate_signal_id()
@@ -617,12 +624,12 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
     if not is_test: increment_daily_signal_count(email)
     return True, {"signal_id": signal_id, "telegram": {"ok": True, "message_id": (res.get("result") or {}).get("message_id")}}
 
-def maybe_send_toowide_notice(email, chat_id, symbol, pct, acc, curr_sym):
-    """Tell the user (max once per day) that a setup was skipped because 0.01 lot is too big for their balance - never silent."""
+def maybe_send_toowide_notice(email, chat_id, symbol, pct, acc, curr_sym, risk_percent=None):
+    """Tell the user (max once per day) that a setup was skipped because it would risk more than their risk % - never silent."""
     try:
         now = datetime.utcnow(); today = now.strftime("%Y-%m-%d"); sent = load_json(HEADSUP_FILE, dict); key = f"{email}|TOOWIDE|{today}"
         if key in sent: return False
-        res = telegram_post("sendMessage", {"chat_id": chat_id, "text": f"ℹ️ A {symbol} setup was found but skipped: even the smallest lot (0.01) would risk {pct}% of your {curr_sym}{acc} account, above the {MAX_RISK_PERCENT:g}% maximum.\nIf your account size in Settings is wrong, update it. Otherwise this pair is too large for your balance - consider forex majors with tighter stops. (Sent once a day.)"})
+        res = telegram_post("sendMessage", {"chat_id": chat_id, "text": f"ℹ️ A {symbol} setup was found but skipped: its stop is so wide that even the smallest lot (0.01) would risk {pct}% of your {curr_sym}{acc} account, more than your {risk_percent}% setting.\nIf you want to receive trades like this (with a HIGH RISK warning), turn on 'Trades bigger than my risk' in Settings on the website. (Only one notice a day - other skipped trades are listed in your Friday summary.)"}, timeout=5)
         if res.get("ok"): sent[key] = now.isoformat(); save_json(HEADSUP_FILE, sent); return True
     except Exception as e: print(f"[TOOWIDE] {e}", file=sys.stderr)
     return False
@@ -852,8 +859,35 @@ def build_trade_plan(symbol, r, user_settings):
             notes.append(f"VERY HIGH RISK 🚨: if you take this trade you risk {actual_pct:.1f}% of your account (your setting is {risk_percent:g}%, the system maximum is {MAX_RISK_PERCENT:g}%). The smallest lot (0.01) is already too big for this stop and a loss would hurt your balance badly. SKIP unless you accept that")
         else:
             notes.append(f"HIGH RISK: this trade risks {actual_pct:.1f}% of your account, above your {risk_percent:g}% setting (the smallest lot, 0.01, is already too big for this stop). A loss would be larger than you planned - take it only if you accept that, otherwise SKIP")
-    info = {"too_risky": too_risky, "actual_risk_pct": round(actual_pct, 1) if acc else None, "leverage_capped": False, "effective_lot": lot_f, "max_lot": round(max_lot, 2), "sized_to_risk": True, "note": " | ".join(notes), "structural": True, "rr": rr}
+    info = {"over_risk": bool(acc) and actual_pct > risk_percent*1.25, "too_risky": too_risky, "actual_risk_pct": round(actual_pct, 1) if acc else None, "leverage_capped": False, "effective_lot": lot_f, "max_lot": round(max_lot, 2), "sized_to_risk": True, "note": " | ".join(notes), "structural": True, "rr": rr}
     return round(sl, dp), round(tp, dp), round(sl_d, 1), round(tp_d, 1), actual_risk, info
+
+def rebase_signal_to_live(entry, user_settings):
+    """A user pressed TOOK on a still-valid signal: the trade is entered at the LIVE price, with the SAME stop loss and take profit.
+    Returns (ok, info). info on success: live entry, sl, tp, rr, risk_amt, lot, note. On refusal: info = reason text."""
+    sym = entry["symbol"]; bull = "BULLISH" in str(entry.get("bias", "")).upper()
+    sl = float(entry["sl"]); tp = float(entry["tp"]); sig_entry = float(entry["entry"]); dp = eng.price_decimals(sym)
+    live = _latest_price(sym); used_live = live is not None
+    if live is None: live = sig_entry
+    if (bull and live <= sl) or ((not bull) and live >= sl):
+        return False, f"price ({live:.{dp}f}) is already through the stop loss ({sl:.{dp}f}), so this trade is no longer valid"
+    if (bull and live >= tp) or ((not bull) and live <= tp):
+        return False, f"price ({live:.{dp}f}) has already reached the take profit ({tp:.{dp}f}), so the move has happened"
+    orig_dist = abs(sig_entry - sl); dist = abs(live - sl); reward = abs(tp - live)
+    if orig_dist > 0 and dist < LATE_TOOK_MIN_STOP_FRAC * orig_dist:
+        return False, f"price has already moved most of the way to the stop loss (now {live:.{dp}f}), so entering here would sit right next to the stop"
+    if reward < LATE_TOOK_MIN_REWARD * dist:
+        return False, f"most of the move has already happened (price {live:.{dp}f}): the remaining reward would be only {reward/dist:.1f}x the risk"
+    plan_r = {"entry": live, "structural": True, "stop_loss": sl, "bias": entry.get("bias", ""), "tp_is_target": True, "take_profit": tp}
+    try:
+        sl2, tp2, _sd, _td, risk_amt, info = build_trade_plan(sym, plan_r, user_settings)
+        rr = info.get("rr") if isinstance(info, dict) else None
+        lot = info.get("effective_lot") if isinstance(info, dict) else None
+        note = info.get("note", "") if isinstance(info, dict) else ""
+    except Exception as e:
+        print(f"[TOOK-LIVE] plan failed for {sym}: {e}", file=sys.stderr)
+        risk_amt, rr, lot, note = entry.get("risk_amt", 0), round(reward / dist, 2), None, ""
+    return True, {"entry": round(live, dp), "sl": sl, "tp": tp, "rr": rr if rr else round(reward / dist, 2), "risk_amt": risk_amt, "lot": lot, "note": note, "used_live": used_live}
 
 def send_telegram_pro(chat_id, signal_id, symbol, score, bias, entry, sl, tp, sl_dist, tp_dist, rr, risk_amt, risk_percent, lot_size, leverage, account_size, confluence_text, currency_symbol="R", mode_name="", rationale="", lev_info=None, footer=""):
     """FIXED: now sends to ONE specific chat_id (the user who's actually
@@ -880,6 +914,7 @@ def send_telegram_pro(chat_id, signal_id, symbol, score, bias, entry, sl, tp, sl
     try: risk_pct_shown = round(float(risk_amt)/float(account_size)*100, 2) if lev_info.get("structural") else risk_percent
     except Exception: risk_pct_shown = risk_percent
     text=f"{mode_emoji} {symbol} {signal_type} | {score}/10 {strength} | {mode_name.upper()}\n\n📊 {currency_symbol}{account_size} Lot {lot_size} Lev {leverage}{lev_note}\n💰 Entry: {entry_fmt}\n🛑 SL: {sl_fmt} ({sl_dist})\n🎯 TP: {tp_fmt} ({tp_dist})\n📊 RR 1:{rr} | Risk {currency_symbol}{risk_amt:.2f} ({risk_pct_shown}%){rationale_line}\n\n🔍 {confluence_text}{footer}\n\n⏰ {sast_now}"
+    text += f"\n\n⏱ Tap TOOK ENTRY within {TOOK_WINDOW_MINUTES} minutes. You are entered at the live market price at that moment - the stop loss and take profit stay as shown above."
     keyboard={"inline_keyboard": [[{"text":"✅ TOOK ENTRY","callback_data":f"TOOK_{signal_id}"},{"text":"❌ SKIP","callback_data":f"SKIP_{signal_id}"}],[{"text":"📊 Journal","url":"https://agent-35-trading-bot.onrender.com/journal"}]]}
     res = telegram_post("sendMessage", {"chat_id":chat_id,"text":text,"reply_markup":keyboard})
     if not res.get("ok"): return {"error": res.get("error", "Telegram send failed")}
@@ -1127,7 +1162,7 @@ def settings_page():
     if not session.get("user"): return redirect("/login")
     email=session.get("user"); is_admin=email=="admin@agent35.com"
     if request.method=="POST":
-        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
+        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
         save_user_settings(email,new_settings)
         return redirect("/dashboard")
     s=get_user_settings(email)
@@ -1157,6 +1192,7 @@ def settings_page():
 <div class='card'><div class='card-title'>Sessions - when to receive signals</div><div style='display:flex;flex-direction:column;gap:8px;margin-top:10px'>{"".join(f"<label style='display:flex;align-items:center;gap:8px;background:#0b1220;border:1px solid #1e293b;padding:10px 12px;border-radius:10px;font-size:12px;cursor:pointer'><input type='checkbox' name='sessions' value='{nm}' {'checked' if nm in s.get('sessions',[]) else ''}> <b>{nm}</b> <span style='color:#64748b'>{(SESSION_HOURS_UTC[nm][0]+2)%24:02d}:00-{(SESSION_HOURS_UTC[nm][1]+2)%24:02d}:00 SAST</span></label>" for nm in ALL_SESSIONS)}</div><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>You only get new signals while one of your chosen sessions is open (trades already open keep being tracked at any time). Pick all three for signals around the clock. </div></div>
 <div class='card'><div class='card-title'>Pullback trades (SMC)</div><select name='pullback_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('pullback_trades',False) else ''}>⚪ Off - only trade WITH the daily bias (recommended)</option><option value='yes' {'selected' if s.get('pullback_trades',False) else ''}>🧪 On - EXPERIMENTAL: also trade the 1H move toward the daily order block (lower win rate in testing)</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Regular mode only. When the daily bias is bullish but the 1H is bearish and falling toward an untaken bullish order block / liquidity (or the reverse), the bot also sends the 1H trade: a SELL when price retests a 1H bearish order block or sweeps premium highs and the 15m turns down, with the take profit at that order block / liquidity. These trades go AGAINST the daily bias for the length of the move, so they are labelled PULLBACK and are riskier than daily-bias trades. Turn off to trade only with the daily bias.</div></div>
 </div>
+<div class='card'><div class='card-title'>Trades bigger than my risk</div><select name='allow_over_risk' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('allow_over_risk',False) else ''}>🛡️ Off - only send trades within my risk % (recommended)</option><option value='yes' {'selected' if s.get('allow_over_risk',False) else ''}>⚠️ On - also send trades that risk MORE than my risk %</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Some setups have a stop so wide that even the smallest lot (0.01) risks more than your risk % - common on gold, indices and crypto with a small account. Off: those trades are skipped (you get one short notice a day). On: they are sent with a clear HIGH RISK warning showing the real % you would risk, and you decide whether to take them.</div></div>
 <div class='card'><div class='card-title'>Fast 1:1 trades</div><select name='fast_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚡ On - also send quick 1:1 trades</option><option value='no' {'selected' if not s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚪ Off - only trades that reach my reward ratio</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Some good setups have too little room for your reward ratio (for example 1:3). With this on, they are still sent with a 1R target instead of being skipped. They are marked FAST 1:1 in the message. Testing found only about 1 such setup a month, so it changes little either way.</div></div>
 <div class='card'><div class='card-title'>Market-shift alert - close before a reversal</div><select name='shift_guard' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('shift_guard',True) else ''}>🛡️ On - warn me to close when the market turns</option><option value='no' {'selected' if not s.get('shift_guard',True) else ''}>⚪ Off - I only close at TP/SL</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>When a trade you TOOK has run about 70% of the way to the target and then price turns (for example on news) and gives back almost all of that profit, the bot tells you to close it now. Example: a 3R target, price reaches +2.5R, then falls back near your entry - you get a CLOSE NOW message and the journal records the trade closed at that price. In testing it raised the win rate (41% to 47%) with the same total profit, but cuts a few trades that would have recovered to the target.</div></div>
 <div class='card'><div class='card-title'>Smooth mode - protect your profits</div><select name='smooth_mode' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('smooth_mode',False) else ''}>⚪ Off - I manage my own stop</option><option value='yes' {'selected' if s.get('smooth_mode',False) else ''}>🔒 On - tell me when to move my stop</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>When ON, the bot messages you while a trade you TOOK is running: at +1R it tells you to move your stop to breakeven, and when price is about 80% of the way to the target it tells you to lock in profit (for a 3R target: at +2.4R move your stop to +1.2R, so a normal pullback does not shake you out). More trades finish at breakeven or a small win instead of a full loss, at the cost of sometimes giving back part of a big winner. Follow the messages for the results shown in your journal to be accurate. <a href='/pair-learning' style='color:#3b82f6'>See what the bot has learned about each pair</a>.</div></div>
@@ -2041,22 +2077,43 @@ def telegram_webhook():
                 # Connection-test signal: acknowledge, track nothing, journal nothing.
                 del pending[signal_id]; save_json(PENDING_FILE, pending)
                 text = "Test signal received ✅ — nothing was tracked."
-            elif cb_data.startswith("TOOK_"):
-                tracked = load_json(TRACK_FILE, dict)
-                tracked[signal_id] = {
-                    "email": entry["email"], "chat_id": entry["chat_id"], "symbol": entry["symbol"],
-                    "time": datetime.now().isoformat(), "bias": entry["bias"], "entry": entry["entry"],
-                    "sl": entry["sl"], "tp": entry["tp"], "risk_amt": entry["risk_amt"], "rr": entry["rr"],
-                    "score": entry["score"], "currency": entry["currency"], "mode": entry["mode"], "smooth": bool(entry.get("smooth")),
-                }
-                save_json(TRACK_FILE, tracked)
+            elif cb_data.startswith("TOOK_") and (lambda sa: sa is None or (datetime.now() - sa).total_seconds() > TOOK_WINDOW_MINUTES * 60)(_safe_dt(entry.get("sent_at", ""))):
+                # TOO LATE: more than TOOK_WINDOW_MINUTES since the signal was sent - the market has moved, so it cannot be taken any more.
                 del pending[signal_id]; save_json(PENDING_FILE, pending)
-
                 journal=load_json(JOURNAL_FILE, list)
-                journal.append({"time":datetime.now().strftime("%m-%d %H:%M"),"symbol":entry["symbol"],"status":"TOOK","result":f"Taken by {user_name} {entry['mode']} Score {entry['score']}/10","pnl":0,"entry":entry["entry"],"sl":entry["sl"],"tp":entry["tp"],"risk_amt":entry["risk_amt"],"rr":entry["rr"],"date":datetime.now().strftime("%Y-%m-%d"),"currency":entry["currency"],"email":entry["email"]})
+                journal.append({"time":datetime.now().strftime("%m-%d %H:%M"),"symbol":entry["symbol"],"status":"MISS","result":f"Too late - not taken within {TOOK_WINDOW_MINUTES} min","pnl":0,"date":datetime.now().strftime("%Y-%m-%d"),"email":entry.get("email")})
                 save_json(JOURNAL_FILE, _trim_journal(journal))
-                text=f"TOOK {entry['symbol']} {entry['entry']} — now tracking, you'll get a result when it hits SL/TP.\nIf you close it yourself before then, tap the button below."
-                extra_markup={"inline_keyboard":[[{"text":"🔒 I've closed this trade","callback_data":f"CLOSE_{signal_id}"}]]}
+                text=f"⌛ Too late - this {entry['symbol']} signal is more than {TOOK_WINDOW_MINUTES} minutes old and the market has moved, so it can't be taken any more. Wait for the next signal."
+            elif cb_data.startswith("TOOK_"):
+                _ok_live, live = rebase_signal_to_live(entry, get_user_settings(entry["email"]))
+                del pending[signal_id]; save_json(PENDING_FILE, pending)
+                if not _ok_live:
+                    # the live price makes the trade invalid (through the stop / target reached / move already happened) - nothing is tracked
+                    journal=load_json(JOURNAL_FILE, list)
+                    journal.append({"time":datetime.now().strftime("%m-%d %H:%M"),"symbol":entry["symbol"],"status":"MISS","result":f"Not taken - {live}","pnl":0,"date":datetime.now().strftime("%Y-%m-%d"),"email":entry.get("email")})
+                    save_json(JOURNAL_FILE, _trim_journal(journal))
+                    text=f"❌ {entry['symbol']} was NOT entered: {live}. Nothing was tracked - don't take this trade."
+                else:
+                    sig_px = entry["entry"]
+                    tracked = load_json(TRACK_FILE, dict)
+                    tracked[signal_id] = {
+                        "email": entry["email"], "chat_id": entry["chat_id"], "symbol": entry["symbol"],
+                        "time": datetime.now().isoformat(), "bias": entry["bias"], "entry": live["entry"],
+                        "sl": entry["sl"], "tp": entry["tp"], "risk_amt": live["risk_amt"], "rr": live["rr"],
+                        "score": entry["score"], "currency": entry["currency"], "mode": entry["mode"], "smooth": bool(entry.get("smooth")),
+                        "signal_entry": sig_px,
+                    }
+                    save_json(TRACK_FILE, tracked)
+                    dp_ = eng.price_decimals(entry["symbol"]); curr_ = get_currency_symbol(entry.get("currency", "ZAR"))
+                    journal=load_json(JOURNAL_FILE, list)
+                    journal.append({"time":datetime.now().strftime("%m-%d %H:%M"),"symbol":entry["symbol"],"status":"TOOK","result":f"Taken by {user_name} {entry['mode']} Score {entry['score']}/10 @ live {live['entry']:.{dp_}f} (signal {float(sig_px):.{dp_}f})","pnl":0,"entry":live["entry"],"sl":entry["sl"],"tp":entry["tp"],"date":datetime.now().strftime("%Y-%m-%d"),"currency":entry.get("currency","ZAR"),"email":entry.get("email")})
+                    save_json(JOURNAL_FILE, _trim_journal(journal))
+                    text=(f"✅ TOOK {entry['symbol']} at {('the LIVE price ' + format(live['entry'], '.'+str(dp_)+'f') + ' (signal said ' + format(float(sig_px), '.'+str(dp_)+'f') + ')') if live['used_live'] else ('the signal price ' + format(live['entry'], '.'+str(dp_)+'f') + ' (live price unavailable right now)')}.\n"
+                          f"Stop loss {float(entry['sl']):.{dp_}f} and take profit {float(entry['tp']):.{dp_}f} are unchanged.\n"
+                          f"Reward:risk is now 1:{live['rr']}" + (f" - lot size {live['lot']}" if live.get('lot') else "") + f" - risk {curr_}{float(live['risk_amt']):.2f}.\n"
+                          + (f"⚠️ {live['note']}\n" if live.get("note") else "") +
+                          "Now tracking - you'll get the result when it hits SL/TP. If you close it yourself first, tap the button below.")
+                    extra_markup={"inline_keyboard":[[{"text":"🔒 I've closed this trade","callback_data":f"CLOSE_{signal_id}"}]]}
             else:  # SKIP
                 del pending[signal_id]; save_json(PENDING_FILE, pending)
                 journal=load_json(JOURNAL_FILE, list)
@@ -2610,7 +2667,7 @@ def cron_check_expiry():
             if owner_chat:
                 bot=os.getenv("TELEGRAM_BOT_TOKEN")
                 if bot:
-                    try: requests.post(f"https://api.telegram.org/bot{bot}/sendMessage", json={"chat_id":owner_chat,"text":f"⌛ Signal for {entry.get('symbol')} expired unactioned — no longer trackable."}, timeout=10)
+                    try: requests.post(f"https://api.telegram.org/bot{bot}/sendMessage", json={"chat_id":owner_chat,"text":f"⌛ Signal for {entry.get('symbol')} expired - not taken within {TOOK_WINDOW_MINUTES} minutes, so it can no longer be entered."}, timeout=10)
                     except Exception: pass
     if pending_expired:
         save_json(PENDING_FILE, pending)
@@ -2668,7 +2725,8 @@ def alert_admin(key, text, every_hours=6):
 _WEEK_LABELS = {"learning": "held back by pair learning (that pair's recent record was poor)",
                 "fvg": "rejected: no fair value gap (the move was not strong enough)",
                 "cost": "skipped: spread too large for the stop distance",
-                "unconfirmed": "zone reached but price never confirmed with a 15m shift"}
+                "unconfirmed": "zone reached but price never confirmed with a 15m shift",
+                "overrisk": "skipped: too big for your risk setting (turn on 'Trades bigger than my risk' in Settings to receive these)"}
 
 def _week_start_str(now=None):
     now = now or datetime.now(); return (now - timedelta(days=now.weekday())).strftime("%Y-%m-%d")
@@ -2709,7 +2767,7 @@ def build_weekly_summary(email, user_settings):
         lines.append(f"📊 Your finished trades: {wins} won, {losses} lost" + (f", {be} breakeven" if be else "") + f" ({cur}{pnl:+.2f})")
     elif sent_n:
         lines.append("📊 Your finished trades: none closed yet this week")
-    held = [(k, len(ev.get(k, []))) for k in ("unconfirmed", "fvg", "cost", "learning") if ev.get(k)]
+    held = [(k, len(ev.get(k, []))) for k in ("unconfirmed", "fvg", "cost", "learning", "overrisk") if ev.get(k)]
     if held:
         lines += ["", "🔍 Setups the bot looked at but did NOT send:"] + [f"• {n} {_WEEK_LABELS[k]}" for k, n in held]
     lines += ["", "The bot only sends a signal when a full setup confirms, and it holds back anything weak on purpose. A quiet week with no signal is the filter doing its job, not the bot being switched off." if sent_n == 0 else
@@ -3012,6 +3070,7 @@ def cron_scan():
                 if ok: sent.append(f"{email}:{sym}"); week_events.append((email, "sent", f"{sym}|{datetime.utcnow().strftime('%Y%m%d%H%M')}"))
                 else:
                     skipped.append(f"{email}:{sym} {info.get('error')}")
+                    if info.get("over_risk"): week_events.append((email, "overrisk", f"{sym}|{_today_u}"))
                     if sym in seen_analysis: seen_analysis[sym]["reason"] = f"SETUP FOUND BUT NOT DELIVERED to {email[:3]}***: {info.get('error')}"
             except Exception as e:
                 skipped.append(f"{email}:{sym} ERROR:{e}")
