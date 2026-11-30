@@ -1420,12 +1420,16 @@ def _entry_from_poi(c, direction, poi, pullback_target=None, trend=False):
         # take the first (nearest, order blocks before liquidity pools) target that leaves enough room; the TP sits
         # AT an order block's near edge, or just before an untaken liquidity pool (which is where price is drawn to)
         cands_t = pullback_target if isinstance(pullback_target, list) else [pullback_target]
-        pullback_target = None; target = None
+        pullback_target = None; target = None; too_far = None
         for t in cands_t:
             if t["tf"] == "liquidity": tl = t["low"] + (0.1 * atr_h1 if direction == "BEARISH" else -0.1 * atr_h1)
             else: tl = t["high"] if direction == "BEARISH" else t["low"]
             rm = (entry - tl) if direction == "BEARISH" else (tl - entry)
-            if risk > 0 and rm >= min_rr_of(c) * risk: pullback_target, target, room = t, tl, rm; break
+            if risk > 0 and rm >= min_rr_of(c) * risk:
+                if rm > PULLBACK_MAX_R * risk: too_far = rm / risk; break      # a counter-trend target this far away almost never gets hit (backtest: 4R+ pullback targets lost -110R)
+                pullback_target, target, room = t, tl, rm; break
+        if pullback_target is None and too_far:
+            return out(f"Pullback target is {too_far:.1f}R away - counter-trend targets beyond {PULLBACK_MAX_R:.0f}R rarely get hit, so it is skipped", common)
         if pullback_target is None:
             t0 = cands_t[0]; tl0 = t0["high"] if (direction == "BEARISH" and t0["tf"] != "liquidity") else (t0["low"] if t0["tf"] != "liquidity" else t0["low"])
             rm0 = ((entry - tl0) if direction == "BEARISH" else (tl0 - entry))
@@ -1486,13 +1490,15 @@ def _entry_from_poi(c, direction, poi, pullback_target=None, trend=False):
         "reason": f"{tag}{score}/10 SMC checklist: " + ", ".join(k for k, v in items.items() if v),
         "rationale": ". ".join(why) + ".", "confluence": ("PULLBACK | " if pullback else ("TREND | " if trend else "")) + " | ".join(k for k, v in items.items() if v),
         "details": {"checklist": dict(items), "notes": notes, "regular_mode": True, "poi": poi, "zone": zone, "pullback": pullback,
-                    **common, "stop": stop, "target_liquidity": target, "room_r": round(room / risk, 2), "tap_index": tap},
+                    **common, "stop": stop, "target_liquidity": target, "room_r": round(room / risk, 2), "tap_index": tap,
+                    "fvg_zone": ({"top": fvg["top"], "bottom": fvg["bottom"]} if fvg else None)},
         "mode": "regular", "structural": True, "mode_stage": "regular", "pullback": pullback, "trend": trend, "tp_is_target": bool(pullback or liq_pool or _fast), "fast": _fast, "tp_liquidity": (liq_pool or {}).get("name"),
         "factors": {**{n: (votes[n][0] == direction) for n in STRATEGY_NAMES}, "zone": zone, "zone_veto_blocked": False},
     }
 
 # Fast 1:1 fallback (setups with too little room get a 1R target instead of being skipped). OFF by default: the real-engine backtest found it
 # adds only ~10 trades in 8 months and they lost (20% win, -5.5R). Turn on for everyone with the env var FAST_TRADES_DEFAULT=on.
+PULLBACK_MAX_R = float(os.getenv("PULLBACK_MAX_R", "4"))   # pullbacks: nearest target must be within this many R
 FAST_TRADES_DEFAULT = os.getenv("FAST_TRADES_DEFAULT", "off").lower() == "on"
 def min_rr_of(c): return c["min_rr"]
 
