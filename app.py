@@ -1039,9 +1039,14 @@ def pro_layout(content, active="Dashboard", is_admin=False):
         else: sess_html+=f"<span style='background:#1e293b;border:1px solid #334155;padding:3px 8px;border-radius:20px;font-size:9px;color:#64748b;margin-right:4px'>{s}</span>"
     tabs=[("Dashboard","📊"),("Journal","📓"),("All Signals","📡"),("News","🗓️"),("Settings","⚙️"),("Referral","👥"),("Plans","💳"),("Guide","📖")]
     if is_admin: tabs.append(("Master","👑"))
-    nav_html=""
+    a45_mode = str(active).startswith("A45")
+    if a45_mode: tabs=[("A45 Dashboard","⚡"),("A45 Journal","📓"),("A45 Settings","⚙️")]
+    _a45_urls = {"A45 Dashboard":"/a45","A45 Journal":"/a45/journal","A45 Settings":"/a45/settings"}
+    _pill = "padding:7px 12px;border-radius:10px;text-decoration:none;font-weight:800;font-size:11px;white-space:nowrap;border:1px solid "
+    nav_html=(f"<a href='/dashboard' style='{_pill}{'#334155;color:#94a3b8' if a45_mode else 'var(--accent);color:var(--accent)'}'>🎯 Agent 35</a>"
+              f"<a href='/a45' style='{_pill}{'var(--accent);color:var(--accent)' if a45_mode else '#334155;color:#94a3b8'}'>⚡ Agent 45</a><span style='border-left:1px solid #1e293b;margin:0 2px'></span>")
     for t,icon in tabs:
-        url="/creator" if t=="Master" else f"/{t.lower().replace(' ','-')}"
+        url=_a45_urls[t] if a45_mode else ("/creator" if t=="Master" else f"/{t.lower().replace(' ','-')}")
         if active==t: nav_html+=f"<a href='{url}' class='nav-active'>{icon} {t}</a>"
         else: nav_html+=f"<a href='{url}' class='nav-item'>{icon} {t}</a>"
     html=f"""<html><head><meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0'>
@@ -1092,7 +1097,7 @@ window.onload=updateClock;
 </head><body>
 <div class='topbar'>
   <div style='display:flex;align-items:center;gap:12px;flex-wrap:wrap'>
-    <div class='logo'>AGENT <span>35</span> PRO</div>
+    <div class='logo'>AGENT <span>{'45' if a45_mode else '35'}</span> {'SCALP' if a45_mode else 'PRO'}</div>
     <span class='badge-live'>LIVE</span>
     <div class='live-clock' id='live-clock'>--:--:-- SAST</div>
   </div>
@@ -3134,7 +3139,7 @@ def _cron_heartbeat(resp):
 
 EXPECTED_CRONS = [("/cron/scan", 30, "finds signals"), ("/cron/track-check", 5, "detects TP / SL hits"),
                   ("/cron/news-check", 10, "news alerts + digests"), ("/cron/check-expiry", 60, "clears stale trades"),
-                  ("/cron/daily-reset", 1440, "resets daily counters")]
+                  ("/cron/daily-reset", 1440, "resets daily counters"), ("/cron/a45-scan", 2, "Agent 45 scalp scan (run every minute)")]
 
 @app.route("/system-check")
 def system_check():
@@ -3292,6 +3297,17 @@ def backup_now():
 @app.route("/master")
 def master_redirect():
     return redirect("/creator") if session.get("user")=="admin@agent35.com" else redirect("/login")
+
+# ================= AGENT 45 (scalping mode - same site, separate account settings; shares only the Telegram link) =================
+try:
+    import agent45 as a45
+    def _a45_send(chat_id, text):
+        return bool(telegram_post("sendMessage", {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).get("ok"))
+    a45.configure(ALL_SYMBOLS, eng.get_values, eng.est_spread, eng.td_budget_status)      # same pairs and same Twelve Data feed as Agent 35
+    _a45_ctx = a45.Ctx(load_json, save_json, _a45_send, BASE_DIR, TG_FILE)
+    a45.register(app, _a45_ctx, pro_layout, alert, lambda: bool(os.getenv("CRON_SECRET")) and request.args.get("secret") == os.getenv("CRON_SECRET"), lambda: bool(session.get("user")))
+except Exception as _e:
+    a45 = None; print(f"[STARTUP] agent45.py not loaded - Agent 45 mode disabled: {_e}", file=sys.stderr)
 
 if __name__=="__main__":
     app.run(host="0.0.0.0", port=10000)
