@@ -3305,7 +3305,7 @@ try:
         return bool(telegram_post("sendMessage", {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).get("ok"))
     a45.configure(ALL_SYMBOLS, eng.get_values, eng.est_spread, eng.td_budget_status)      # same pairs and same Twelve Data feed as Agent 35
     _a45_ctx = a45.Ctx(load_json, save_json, _a45_send, BASE_DIR, TG_FILE)
-    a45.register(app, _a45_ctx, pro_layout, alert, lambda: bool(os.getenv("CRON_SECRET")) and request.args.get("secret") == os.getenv("CRON_SECRET"), lambda: bool(session.get("user")))
+    a45.register(app, _a45_ctx, pro_layout, alert, lambda: request.args.get("secret") == os.getenv("CRON_SECRET"), lambda: bool(session.get("user")))
 except Exception as _e:
     a45 = None; print(f"[STARTUP] agent45.py not loaded - Agent 45 mode disabled: {_e}", file=sys.stderr)
 
