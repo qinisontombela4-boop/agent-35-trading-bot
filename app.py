@@ -176,7 +176,7 @@ WEEKLOG_FILE = os.path.join(BASE_DIR, "weekly_log.json")              # per user
 TG_LINK_FILE = os.path.join(BASE_DIR, "tg_link_tokens.json")          # one-tap Telegram link tokens (30 min, single use)
 
 ALL_SYMBOLS = ["EURUSD","GBPUSD","USDJPY","USDCHF","AUDUSD","USDCAD","NZDUSD","EURJPY","GBPJPY","EURGBP","AUDJPY","CADJPY","CHFJPY","EURCHF","GBPCHF","EURAUD","GBPAUD","EURCAD","GBPCAD","EURNZD","GBPNZD","AUDNZD","AUDCAD","NZDCAD","AUDCHF","NZDJPY","XAUUSD","XAGUSD","XTIUSD","XBRUSD","US30","NAS100","SPX500","GER40","UK100","FRA40","ESP35","ITA40","JPN225","AUS200","BTCUSD","ETHUSD","SOLUSD","BNBUSD","XRPUSD","ADAUSD","DOGEUSD","DOTUSD","AVAXUSD","LINKUSD","MATICUSD","LTCUSD"]
-DEFAULT_WATCHLIST = [s for s in ("XAUUSD","EURUSD","NAS100","SPX500","US30","BTCUSD") if s in ALL_SYMBOLS] or ALL_SYMBOLS[:6]   # the pairs with a proven record in the backtests
+DEFAULT_WATCHLIST = [s for s in ("XAUUSD","SPX500","US30","NAS100","BTCUSD") if s in ALL_SYMBOLS] or ALL_SYMBOLS[:5]   # new-user default: the pairs that make the profit in the backtests (gold + US indices carry it; EURUSD is left out because it loses)
 CURRENCY_MAP = {"ZAR":{"symbol":"R","name":"Rand"},"USD":{"symbol":"$","name":"Dollar"},"EUR":{"symbol":"€","name":"Euro"},"GBP":{"symbol":"£","name":"Pound"}}
 
 # ================= STORAGE =================
@@ -360,7 +360,7 @@ def maybe_send_pause_notice(email, chat_id, why):
 
 def get_user_settings(email):
     settings = load_json(SETTINGS_FILE, dict)
-    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":False,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False}
+    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False}
     s = settings.get(email, default)
     for k,v in default.items():
         if k not in s: s[k]=v
@@ -1025,23 +1025,37 @@ input:focus{{outline:none;border-color:var(--accent)}}
 h2{{text-align:center}}
 </style></head><body>
 <div class='auth-card'>
-<div class='auth-logo'><div class='name'>AGENT <span>35</span> PRO</div><div class='tag'>Unified Strategy • 2 Modes • Score {MIN_SCORE}+ Send</div></div>
+<div class='auth-logo'><div class='name'>AGENT <span>35</span> PRO</div><div class='tag'>SMC Strategy • Score {MIN_SCORE}+ Send</div></div>
 {body_html}
 </div>
 </body></html>"""
+
+A45_THEME = """
+:root{ --bg:#08040f; --panel:#150d28; --panel-2:#1b1233; --border:#2d1f52; --border-hover:#4c3a85;
+  --text:#ede9fe; --muted:#7c6fa3; --muted-2:#b4a7d6; --accent:#a855f7; --accent-2:#7c3aed; --info:#38bdf8; }
+body{background:radial-gradient(1200px 500px at 80% -10%,#1d0f3d 0%,var(--bg) 60%) fixed}
+.topbar{background:rgba(21,13,40,0.95)} .navbar{background:#0d0719}
+.live-clock,.pro-badge{background:#0d0719} .logo{background:linear-gradient(90deg,#e9d5ff,#c084fc);-webkit-background-clip:text;background-clip:text;color:transparent}
+.logo span{color:#f0abfc;-webkit-text-fill-color:#f0abfc}
+.btn-primary,.nav-active{box-shadow:0 4px 14px rgba(168,85,247,0.35)}
+.pill-win{background:rgba(16,185,129,0.15);color:#10b981} .pill-took{background:rgba(168,85,247,0.15);color:#c084fc;border:1px solid rgba(168,85,247,0.25)}
+td{border-bottom:1px solid #1d1338}
+"""
 
 def pro_layout(content, active="Dashboard", is_admin=False):
     user=session.get("user","Guest")
     active_sess = get_active_sessions()
     sess_html = ""
     for s in ["Asia","London","New York"]:
-        if s in active_sess: sess_html+=f"<span style='background:#10b981;padding:3px 8px;border-radius:20px;font-size:9px;font-weight:800;color:white;margin-right:4px;animation:pulse 2s infinite'>● {s}</span>"
+        if s in active_sess: sess_html+=f"<span style='background:var(--accent);padding:3px 8px;border-radius:20px;font-size:9px;font-weight:800;color:white;margin-right:4px;animation:pulse 2s infinite'>● {s}</span>"
         else: sess_html+=f"<span style='background:#1e293b;border:1px solid #334155;padding:3px 8px;border-radius:20px;font-size:9px;color:#64748b;margin-right:4px'>{s}</span>"
     tabs=[("Dashboard","📊"),("Journal","📓"),("All Signals","📡"),("News","🗓️"),("Settings","⚙️"),("Referral","👥"),("Plans","💳"),("Guide","📖")]
     if is_admin: tabs.append(("Master","👑"))
-    a45_mode = str(active).startswith("A45")
-    if a45_mode: tabs=[("A45 Dashboard","⚡"),("A45 Journal","📓"),("A45 Settings","⚙️")]
-    _a45_urls = {"A45 Dashboard":"/a45","A45 Journal":"/a45/journal","A45 Settings":"/a45/settings"}
+    a45_mode = str(active).startswith("A45") or request.path.startswith("/a45")
+    if a45_mode and not str(active).startswith("A45"): active = "A45 " + str(active)
+    if a45_mode: tabs=[("A45 Dashboard","⚡"),("A45 Journal","📓"),("A45 All Signals","📡"),("A45 News","🗓️"),("A45 Settings","⚙️")]
+    _a45_urls = {"A45 Dashboard":"/a45","A45 Journal":"/a45/journal","A45 All Signals":"/a45/signals","A45 News":"/a45/news","A45 Settings":"/a45/settings"}
+    if a45_mode and request.path.startswith("/a45/news"): content = content.replace("href='/news?","href='/a45/news?").replace("href='/news'","href='/a45/news'")
     _pill = "padding:7px 12px;border-radius:10px;text-decoration:none;font-weight:800;font-size:11px;white-space:nowrap;border:1px solid "
     nav_html=(f"<a href='/dashboard' style='{_pill}{'#334155;color:#94a3b8' if a45_mode else 'var(--accent);color:var(--accent)'}'>🎯 Agent 35</a>"
               f"<a href='/a45' style='{_pill}{'var(--accent);color:var(--accent)' if a45_mode else '#334155;color:#94a3b8'}'>⚡ Agent 45</a><span style='border-left:1px solid #1e293b;margin:0 2px'></span>")
@@ -1051,9 +1065,10 @@ def pro_layout(content, active="Dashboard", is_admin=False):
         else: nav_html+=f"<a href='{url}' class='nav-item'>{icon} {t}</a>"
     html=f"""<html><head><meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0'>
 {FAVICON}
-<title>{active} - AGENT 35 PRO</title>
+<title>{active} - {'AGENT 45' if a45_mode else 'AGENT 35 PRO'}</title>
 <style>
 {SHARED_STYLE_VARS}
+{A45_THEME if a45_mode else ''}
 @keyframes pulse{{0%{{opacity:1}}50%{{opacity:0.6}}100%{{opacity:1}}}}
 body{{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,Inter,Arial,sans-serif;margin:0;padding:0; -webkit-font-smoothing:antialiased}}
 .topbar{{background:rgba(15,23,42,0.95);backdrop-filter:blur(12px);padding:12px 16px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100;border-bottom:1px solid var(--border);flex-wrap:wrap;gap:8px}}
@@ -1149,11 +1164,11 @@ def dashboard():
     tg_status="✅ Connected" if email in tg_users else "⚠️ Not linked"
     pnl_color="#10b981" if stats['total_pnl']>=0 else "#ef4444"
     admin_link="<a href='/creator' class='btn-secondary' style='background:#f59e0b;color:white;font-weight:700;border-color:#f59e0b'>👑 Creator Panel</a>" if is_admin else ""
-    mode_badge = "⚡ SCALP MODE - Fast M5 - 10-20/day" if mode=="scalp" else "🎯 REGULAR MODE - Swing - 2-5/day"
+    mode_badge = "🎯 REGULAR MODE - Swing - 2-5/day"
     content=f"""
 <div class='main'>
 {_open_trades_html(email, curr_sym)}
-<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{pnl_color}'>{curr_sym}{stats['total_pnl']:.2f}</div><div style='background:#0b1220;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'><div><div style='font-size:9px;color:#64748b'>TODAY</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['daily']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>WEEK</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['weekly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>MONTH</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['monthly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>YEAR</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['yearly']:.2f}</div></div></div><div class='card-sub'>{mode_badge}<br>Score /10: regular and scalp both need {REGULAR_MIN_SCORE}+ (7=strong, 8+=A+)</div></div>
+<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{pnl_color}'>{curr_sym}{stats['total_pnl']:.2f}</div><div style='background:#0b1220;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'><div><div style='font-size:9px;color:#64748b'>TODAY</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['daily']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>WEEK</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['weekly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>MONTH</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['monthly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>YEAR</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['yearly']:.2f}</div></div></div><div class='card-sub'>{mode_badge}<br>Score /10: needs {REGULAR_MIN_SCORE}+ (7=strong, 8+=A+)</div></div>
 <div class='card'><div class='card-title'>Performance</div><div class='card-value'>{stats['total_trades']} Trades • {stats['win_rate']}% WR</div><div class='card-sub'>✅ Wins: {stats['wins']} ❌ Losses: {stats['losses']} ➖ BE: {stats['be']}<br><br>Telegram: {tg_status}<br>Referrals: {ref_count}/10 free lifetime<br>Tracked: {tracked_count}/{MAX_TRACKED} active (limit 6)</div></div>
 <div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>{curr_sym}{user_settings.get('account_size',142)}</div><div class='card-sub'>Lot Size: {user_settings.get('lot_size',0.01)} • Lev {user_settings.get('leverage','1:500')}<br>Risk: {user_settings.get('risk_percent',1)}% • RR 1:{user_settings.get('rr_ratio',2.0)}<br>Currency: {user_settings.get('currency','ZAR')} {curr_sym}<br>Mode: {mode.upper()} - All strategies as ONE<br><a href='/settings' style='color:#10b981;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
 <div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/dashboard-scan' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/test-telegram' class='btn-secondary'>📤 Test Telegram</a><a href='/link-telegram' class='btn-secondary'>🔗 Link Telegram</a><a href='/export-journal' class='btn-secondary'>📥 Export Journal CSV</a><a href='/clear-tracked' class='btn-secondary' style='color:#ef4444'>Clear Tracked ({tracked_count}/{MAX_TRACKED})</a>{admin_link}</div></div>
@@ -1176,17 +1191,11 @@ def settings_page():
     curr=s.get('currency','ZAR'); mode=s.get('trading_mode','regular')
     currency_options="".join([f"<option value='{code}' {'selected' if curr==code else ''}>{code} - {info['symbol']} {info['name']}</option>" for code,info in CURRENCY_MAP.items()])
     content=f"""<div style='max-width:1100px;margin:0 auto;padding:14px'>
-<h1 style='font-size:20px;font-weight:900;margin-bottom:4px'>Settings - Unified Strategy</h1><p style='color:#64748b;font-size:12px;margin-top:0'>One strategy combining all 10 strategies as one score 0-10. Choose mode only. Score {MIN_SCORE}+ sends.</p>
+<h1 style='font-size:20px;font-weight:900;margin-bottom:4px'>Settings - Agent 35</h1><p style='color:#64748b;font-size:12px;margin-top:0'>One SMC strategy scored 0-10. Score {MIN_SCORE}+ sends. Scalping is handled by Agent 45.</p>
 <div style='display:grid;grid-template-columns:1fr;gap:12px;margin-top:12px'>{_open_trades_html(email, get_currency_symbol(s.get('currency','ZAR'))) or "<div class='card'><div class='card-title'>Open trades</div><div style='font-size:11px;color:#94a3b8;margin-top:4px'>No open trades. When you take a trade and later close it yourself, you can tell the bot here (or with the Telegram button / /close).</div></div>"}</div>
 <form method='post'>
 <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:16px'>
-<div class='card' style='border:2px solid #10b981'><div class='card-title'>Trading Mode - 2 Modes Only</div><select name='trading_mode' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #10b981'>
-<option value='regular' {'selected' if mode=='regular' else ''}>🎯 REGULAR (SMC) - Daily bias + 1H order block + 15m/5m entry - Score {REGULAR_MIN_SCORE}+ send</option>
-<option value='scalp' disabled>🔒 SCALP - locked: still in testing, not available yet</option>
-</select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>
-<div style='background:rgba(245,158,11,.12);border:1px solid #f59e0b;border-radius:8px;padding:8px;margin-bottom:8px;color:#fcd34d'>⚠️ <b>Scalp mode sends very few signals.</b> The spread is too big for its tiny stops on EURUSD, GBPUSD, USDCHF, ETHUSD, NAS100 and BTCUSD, so those pairs almost never qualify, and across all pairs it lost money in testing. Regular mode is recommended.</div><b>REGULAR (SMC):</b> The daily structure sets the ONLY direction. On the 1H chart the bot maps swing structure (BOS/CHoCH), the premium/discount range and unmitigated order blocks; it waits for price to tap an order block in the right half of the range, then needs a 15m structure shift (and ideally a 5m trigger) before sending. The stop sits beyond the order block, and the lot is sized so a stop-out costs your risk %. Best for Gold/Forex/Indices. Choose: {MIN_SCORE}=takeable, 6=good, 7=strong, 8+=A+<br><br>
-<b>SCALP:</b> the same SMC logic one timeframe lower: 4H sets the bias, a 15m order block is the zone and a 5m structure shift is the entry. Stops sit beyond the order block. London / New York hours only (crypto 24/7). Smaller targets, faster trades.
-</div></div>
+<div class='card' style='border:2px solid #10b981'><div class='card-title'>Trading Mode</div><input type='hidden' name='trading_mode' value='regular'><div style='margin-top:8px;font-weight:800;font-size:13px'>🎯 REGULAR (SMC)</div><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.5'>Daily bias + 1H order block + 15m/5m entry - Score {REGULAR_MIN_SCORE}+ sends. Fast scalping now lives in its own mode: tap <b>⚡ Agent 45</b> at the top of the page.</div></div>
 <div class='card'><div class='card-title'>Currency</div><select name='currency' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'>{currency_options}</select></div>
 <div class='card'><div class='card-title'>Account Size</div><input name='account_size' type='number' step='0.01' value='{s.get('account_size',142)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'></div>
 <div class='card'><div class='card-title'>Lot Size</div><input name='lot_size' type='number' step='0.01' value='{s.get('lot_size',0.01)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'></div>
@@ -1373,7 +1382,7 @@ def dashboard_scan():
                 rows+=f"<tr><td style='font-weight:700'>{s}</td><td colspan=4><span class='pill' style='background:rgba(245,158,11,0.15);color:#f59e0b'>Rate limited — try again shortly</span></td></tr>"
             else:
                 rows+=f"<tr><td>{s}</td><td colspan=4 style='color:#ef4444;font-size:10px'>{err_msg[:50]}</td></tr>"
-    mode_badge = "⚡ SCALP MODE" if mode=="scalp" else "🎯 REGULAR MODE"
+    mode_badge = "🎯 REGULAR MODE"
     content=f"""<div style='max-width:1600px;margin:0 auto;padding:14px'>
 <div class='table-card'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px'><div><h2 style='font-size:16px;font-weight:800;margin:0'>Market Scan - {mode_badge} - Unified Strategy</h2><p style='font-size:11px;color:#64748b;margin:4px 0 0'>One strategy combining all methods as one score. Threshold: {REGULAR_MIN_SCORE}+ for both modes. 7=strong, 8+=A+. Your tracked: {my_tracked_count}/{MAX_TRACKED}</p></div><a href='/clear-tracked' style='background:#1e293b;border:1px solid #334155;color:white;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:11px'>Clear Tracked</a></div>
 <table><tr><th>Symbol</th><th>Score</th><th>Bias</th><th>Signal</th><th>Action</th></tr>{rows}</table></div></div>"""
@@ -1426,12 +1435,16 @@ def market_map_page():
     return pro_layout(f"<div style='max-width:1000px;margin:0 auto;padding:14px'><h1 style='font-size:20px;font-weight:900;margin:0 0 10px'>🗺️ Market Map</h1>{head}{body}</div>","All Signals", is_admin=is_admin)
 
 @app.route("/news")
+@app.route("/a45/news")
 def news_page():
     if not session.get("user"): return redirect("/login")
     email=session.get("user"); is_admin=email=="admin@agent35.com"; user_settings=get_user_settings(email)
     if not NEWS_MODULE_OK:
         return pro_layout("<div style='max-width:700px;margin:40px auto'><div class='card' style='border:1px solid #ef444455'><h2 style='font-size:15px'>⚠️ Files out of sync</h2><p style='color:#94a3b8;font-size:13px;line-height:1.6'>app.py and news_calendar.py are from different deliveries, so the calendar can't load. Upload BOTH files from the same delivery and redeploy. (Check /health: it shows each file's build.)</p></div></div>", "News", is_admin=is_admin)
     watched = set(user_settings.get("symbols", []))
+    if request.path.startswith("/a45"):
+        try: watched = set(a45.get_settings(_a45_ctx, email)["symbols"])
+        except Exception: pass
 
     # Impact filter — defaults to ALL events. ("Low+" arrives as "Low " because a
     # raw + in a URL means space; accept both so the Low+/Medium+ buttons work.)
@@ -1952,7 +1965,9 @@ def send_signal():
 @app.route("/export-journal")
 def export_journal():
     if not session.get("user"): return redirect("/login")
-    journal=load_json(JOURNAL_FILE, list); output=io.StringIO(); writer=csv.writer(output); writer.writerow(["Time","Symbol","Status","Result","PnL","Date"])
+    journal=load_json(JOURNAL_FILE, list)
+    if session.get("user")!="admin@agent35.com": journal=[j for j in journal if j.get("email")==session.get("user")]   # each user exports only their own trades
+    output=io.StringIO(); writer=csv.writer(output); writer.writerow(["Time","Symbol","Status","Result","PnL","Date"])
     for j in journal: writer.writerow([j.get("time",""),j.get("symbol",""),j.get("status",""),j.get("result",""),j.get("pnl",0),j.get("date","")])
     return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition":"attachment;filename=journal.csv"})
 
@@ -2480,6 +2495,7 @@ def cron_news_check():
     return jsonify({"checked": len(events), "newly_alerted": newly_alerted, "auto_flagged": flagged_total,
                     "leans_logged": leans_logged, "digests": digests, "scored": scored, "calendar": nc.status_summary()})
 
+_HIT_TIME = {}   # id(entry) -> start time of the candle that touched SL/TP (so the journal can show when it really happened)
 _TRACK_CANDLES = {}   # symbol -> (fetched_at, candles, outputsize)
 
 def check_trade_outcome(entry, candles, sl, tp):
@@ -2495,8 +2511,8 @@ def check_trade_outcome(entry, candles, sl, tp):
         hi, lo = k["high"], k["low"]
         hit_tp = hi >= tp if is_bull else lo <= tp
         hit_sl = lo <= sl if is_bull else hi >= sl
-        if hit_sl: return "LOSS", sl
-        if hit_tp: return "WIN", tp
+        if hit_sl: _HIT_TIME[id(entry)] = k.get("time"); return "LOSS", sl
+        if hit_tp: _HIT_TIME[id(entry)] = k.get("time"); return "WIN", tp
     return None, None
 
 @app.route("/cron/track-check")
@@ -2599,6 +2615,13 @@ def cron_track_check():
             j_status = "WIN" if outcome == "LOCKED" else outcome
             j_result = {"BE": f"Auto-detected BE (stop at breakeven, as advised) @ {current}",
                         "LOCKED": f"Auto-detected WIN (stopped at locked profit +{(mres or {}).get('lock_r', 0):g}R) @ {current}"}.get(outcome, f"Auto-detected {outcome} @ {current}")
+            hit_t = _HIT_TIME.pop(id(entry), None)
+            if hit_t:
+                try:
+                    hd = _safe_dt(str(hit_t).replace(" ", "T"))
+                    if hd and (now - hd).total_seconds() > 1800:     # detected well after it happened (data gap / feed limit): say so
+                        j_result += f" [price touched it at {hd.strftime('%m-%d %H:%M')}, logged late]"
+                except Exception: pass
             journal = load_json(JOURNAL_FILE, list)
             journal.append({
                 "time": now.strftime("%m-%d %H:%M"), "symbol": sym,
@@ -3236,7 +3259,7 @@ def health():
     # to debug. Now reads the real live value straight from the engine's
     # own confluence config instead of a second, hand-maintained number.
     system = load_json(SYSTEM_FILE, dict)
-    return jsonify({"ok":True,"last_scan":system.get("last_scan"),"total_scans":system.get("total_scans",0),"calendar":nc.status_summary(),"cron_secret_set":bool(os.getenv("CRON_SECRET")),"telegram_token_set":bool(os.getenv("TELEGRAM_BOT_TOKEN")),"twelve_data_keys":len(eng.KEYS),"version":"V24 - per-user signal delivery & tracking","symbols":len(ALL_SYMBOLS),"tracked_total_all_users":len(tracked),"per_user_limit":MAX_TRACKED,"data_feed":td_status(),"last_scan_stats":system.get("last_scan_stats"),"last_track_check":system.get("last_track_check"),"min_score":eng.DEFAULT_WEIGHTS.get("min_score"),"max_opposing":eng.DEFAULT_WEIGHTS.get("max_opposing"),"modes":["regular","scalp"]})
+    return jsonify({"ok":True,"last_scan":system.get("last_scan"),"total_scans":system.get("total_scans",0),"calendar":nc.status_summary(),"cron_secret_set":bool(os.getenv("CRON_SECRET")),"telegram_token_set":bool(os.getenv("TELEGRAM_BOT_TOKEN")),"twelve_data_keys":len(eng.KEYS),"version":"V24 - per-user signal delivery & tracking","symbols":len(ALL_SYMBOLS),"tracked_total_all_users":len(tracked),"per_user_limit":MAX_TRACKED,"data_feed":td_status(),"last_scan_stats":system.get("last_scan_stats"),"last_track_check":system.get("last_track_check"),"min_score":eng.DEFAULT_WEIGHTS.get("min_score"),"max_opposing":eng.DEFAULT_WEIGHTS.get("max_opposing"),"modes":["regular"]})
 
 @app.route("/debug-signal")
 def debug_signal():
