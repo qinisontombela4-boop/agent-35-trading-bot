@@ -29,6 +29,7 @@ METALS_ENERGY = ("XAU", "XAG", "XTI", "XBR")
 INDICES = ("US30", "NAS100", "SPX500", "GER40", "UK100", "FRA40", "ESP35", "ITA40", "JPN225", "AUS200")
 SYMBOLS = []; SYM = {}
 _EST_SPREAD = None; _GET_VALUES = None; _BUDGET = None
+LOCKED = os.getenv("A45_LOCKED", "on").lower() != "off"      # Agent 45 is still being tested: nobody can switch it on (set A45_LOCKED=off on Render to unlock)
 A45_MAX_SYMBOLS_PER_USER = int(os.getenv("A45_MAX_SYMBOLS_PER_USER", "4"))
 A45_MIN_SHARE = float(os.getenv("A45_MIN_SHARE", "0.5"))      # share of the Twelve Data per-minute budget Agent 45 may use
 A45_DAILY_SHARE = float(os.getenv("A45_DAILY_SHARE", "0.4"))  # share of the daily credits Agent 45 may use (the rest stays for Agent 35)
@@ -57,7 +58,7 @@ def cost_pct_for(name, price):
     """Round-trip cost (spread + fees) in % of price, using the same assumptions as the original Agent 45 script:
     EURUSD 0.006%, gold 0.02%, crypto 0.08%. Other pairs scale from those (majors ~0.7 pip, other forex ~1.5 pips)."""
     if not price: return 0.0
-    if name.startswith("XAU"): return 0.02
+    if name.startswith("XAU"): return 0.012
     if name.startswith("XAG"): return 0.04
     if name[:3] in ("XTI", "XBR"): return 0.04
     if name[:3] in CRYPTO: return 0.08
@@ -76,15 +77,15 @@ def market_open(name, now):
 
 P = dict(ema_fast=9, ema_slow=21, htf_fast=20, htf_slow=50, atr_len=14, rsi_len=14, pullback_atr=0.35, pullback_lookback=4,
          min_body_atr=0.35, rsi_long_min=45, rsi_long_max=72, rsi_short_min=28, rsi_short_max=55, swing_bars=4,
-         sl_buffer_atr=0.15, min_risk_atr=0.6, max_risk_atr=1.8, rr=1.5, max_hold_bars=15, cooldown_bars=5,
-         min_rvol=0.0, rvol_len=20, max_cost_frac=0.25)
+         sl_buffer_atr=0.15, min_risk_atr=1.5, max_risk_atr=3.0, rr=3.0, max_hold_bars=60, cooldown_bars=5,
+         min_rvol=0.0, rvol_len=20, max_cost_frac=0.05)   # tuned on 3 months of real gold M1 data: only scalps where the spread is <=5% of the stop, wider stop, 3R target
 RISK = dict(max_daily_loss_r=3.0, max_consecutive_losses=3, pause_minutes=30)
 NEWS = dict(enabled=True, blackout_minutes=10, crypto_too=True)
 NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 SIGNAL_VALID_MIN = 3
 MAX_JOURNAL = 4000
 
-DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD", "EURUSD"], "max_per_day": 20}
+DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD"], "max_per_day": 20}
 
 
 # ═════════════════════════════ INDICATORS (pure python, same maths as pandas ewm(adjust=False)) ═════════════════════════════
@@ -190,6 +191,37 @@ def analyze(candles, cost_pct, p=None, only_last=True):
                     row.update(side=-1, sl=sl_s, risk=risk_s, tp=c[i] - p["rr"] * risk_s)
         rows.append(row)
     return rows[-1] if only_last else rows
+
+
+def explain(candles, cost_pct, p=None):
+    """Plain-language state of the LAST closed candle for the All Signals page: which check is the first one stopping a scalp."""
+    p = p or P
+    N = len(candles)
+    if N < 60: return {"side": 0, "reason": "Not enough candles yet", "bias": 0, "trend": 0, "rsi": None, "cost_frac": None, "price": candles[-1][4] if N else None}
+    o = [x[1] for x in candles]; h = [x[2] for x in candles]; l = [x[3] for x in candles]; c = [x[4] for x in candles]; ts = [x[0] for x in candles]
+    ef, es = ema(c, p["ema_fast"]), ema(c, p["ema_slow"]); a, r = atr(h, l, c, p["atr_len"]), rsi(c, p["rsi_len"]); bias = htf_bias(ts, c, p)
+    i = N - 1; lb = p["pullback_lookback"]; sb = p["swing_bars"]
+    b = bias[i]; trend = 1 if ef[i] > es[i] else -1
+    row = analyze(candles, cost_pct, p)
+    out = {"side": 0, "bias": b, "trend": trend, "rsi": r[i], "price": c[i], "cost_frac": None, "reason": ""}
+    side = b if b else 0
+    if row and row["side"]:
+        out.update(side=row["side"], reason="Setup ready - scalp signal fires on this candle", cost_frac=(c[i] * cost_pct / 100.0) / row["risk"]); return out
+    if b == 0: out["reason"] = "5-minute trend is flat or mixed - waiting for a clear direction"; return out
+    if trend != b: out["reason"] = "1-minute trend does not agree with the 5-minute trend yet"; return out
+    touched = any((l[j] <= es[j] + p["pullback_atr"] * a[j]) if b > 0 else (h[j] >= es[j] - p["pullback_atr"] * a[j]) for j in range(i - lb + 1, i + 1))
+    if not touched: out["reason"] = "Trend is clear but price has not pulled back to the average yet"; return out
+    body = abs(c[i] - o[i])
+    strong = (c[i] > o[i] and c[i] > ef[i] and c[i] > h[i - 1]) if b > 0 else (c[i] < o[i] and c[i] < ef[i] and c[i] < l[i - 1])
+    if not strong or body < p["min_body_atr"] * a[i]: out["reason"] = "Pulled back - waiting for a strong candle back in the trend direction"; return out
+    lo_r, hi_r = (p["rsi_long_min"], p["rsi_long_max"]) if b > 0 else (p["rsi_short_min"], p["rsi_short_max"])
+    if not (lo_r <= r[i] <= hi_r): out["reason"] = f"Momentum (RSI {r[i]:.0f}) is outside the safe band {lo_r}-{hi_r}"; return out
+    lo_sw = min(l[i - sb + 1:i + 1]); hi_sw = max(h[i - sb + 1:i + 1])
+    risk = max(c[i] - (lo_sw - p["sl_buffer_atr"] * a[i]), p["min_risk_atr"] * a[i]) if b > 0 else max((hi_sw + p["sl_buffer_atr"] * a[i]) - c[i], p["min_risk_atr"] * a[i])
+    out["cost_frac"] = (c[i] * cost_pct / 100.0) / risk if risk else None
+    if risk > p["max_risk_atr"] * a[i]: out["reason"] = "Stop would be too wide for a scalp - skipped"; return out
+    if out["cost_frac"] is not None and out["cost_frac"] > p["max_cost_frac"]: out["reason"] = f"Costs too high: spread would eat {out['cost_frac']*100:.0f}% of the stop (max {p['max_cost_frac']*100:.0f}%)"; return out
+    out["reason"] = "Waiting for the next candle"; return out
 
 
 def valid_fill(side, fill, sl, tp):
@@ -341,6 +373,7 @@ class Ctx:
 def get_settings(ctx, email):
     s = (ctx.load_json(ctx.SETTINGS, dict) or {}).get(email) or {}
     out = {**DEFAULT_SETTINGS, **s}
+    if LOCKED: out["enabled"] = False
     try: out["balance"] = max(10.0, float(out["balance"]))
     except (TypeError, ValueError): out["balance"] = 1000.0
     try: out["risk_pct"] = max(0.1, min(float(out["risk_pct"]), 5.0))
@@ -358,6 +391,7 @@ def save_settings(ctx, email, s):
 
 def _recipients(ctx):
     """Enabled users with a linked Telegram chat: [(email, chat_id, settings)]."""
+    if LOCKED: return []
     tg = ctx.load_json(ctx.TG, dict) or {}; sets = ctx.load_json(ctx.SETTINGS, dict) or {}
     out = []
     for email, s in sets.items():
@@ -387,6 +421,7 @@ def _stats(rows):
 def scan(ctx, fetch=None, now=None, force=False):
     fetch = fetch or fetch_candles
     now = now if now is not None else time.time()
+    if LOCKED and not force: return {"skipped": "Agent 45 is locked while it is being tested"}
     st = ctx.load_json(ctx.STATE, dict) or {}
     if not force and now - st.get("scan_lock", 0) < 40:
         return {"skipped": "another scan is still running"}
@@ -534,47 +569,136 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         share = int(bs.get("daily_limit", 800) * A45_DAILY_SHARE)
         return f"Data: Twelve Data 1-minute candles (same feed as Agent 35). Data credits used by Agent 45 today: {used} of {share}."
 
+    def _periods(jr):
+        n = datetime.now(UTC); today = n.strftime("%Y-%m-%d"); wk = (n - timedelta(days=n.weekday())).strftime("%Y-%m-%d")
+        mo = n.strftime("%Y-%m"); yr = n.strftime("%Y"); out = {"today": 0.0, "week": 0.0, "month": 0.0, "year": 0.0}
+        for r in jr:
+            d = str(r.get("closed", ""))[:10]; v = float(r.get("pnl", 0) or 0)
+            if d == today: out["today"] += v
+            if d >= wk: out["week"] += v
+            if d.startswith(mo): out["month"] += v
+            if d.startswith(yr): out["year"] += v
+        return out
+
+    def _money(x): return f"${x:+,.2f}"
+    def _col(x): return "#10b981" if x >= 0 else "#ef4444"
+
     @app.route("/a45")
     def a45_dashboard():
         if not _me(): return redirect("/login")
         email = _me(); us = get_settings(ctx, email); st = ctx.load_json(ctx.STATE, dict) or {}
         tg = (ctx.load_json(ctx.TG, dict) or {}).get(email, {}).get("chat_id")
-        jr = user_journal(ctx, email); s_all = _stats(jr)
-        today = datetime.now(UTC).strftime("%Y-%m-%d"); s_today = _stats([r for r in jr if str(r.get("closed", ""))[:10] == today])
+        jr = user_journal(ctx, email); s_all = _stats(jr); per = _periods(jr)
+        wins = sum(1 for r in jr if r["r"] > 0); losses = sum(1 for r in jr if r["r"] <= 0)
         opn = [o for o in (st.get("open") or {}).values() if any(r["email"] == email for r in o["recipients"])]
-        opn_html = "".join(f"<tr><td>{esc(o['symbol'])}</td><td>{'BUY' if o['side']==1 else 'SELL'}</td><td>{fp(o['entry'])}</td><td>{fp(o['sl'])}</td><td>{fp(o['tp'])}</td></tr>" for o in opn) or "<tr><td colspan=5 style='color:#64748b;text-align:center;padding:14px'>No open scalps.</td></tr>"
-        rows = "".join(f"<tr><td style='color:#94a3b8'>{esc(str(r.get('closed',''))[5:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td>{esc(r['reason'])}</td><td>{r['r']:+.2f}R</td><td style='font-weight:700'>${r['pnl']:+,.2f}</td></tr>" for r in reversed(jr[-8:])) or "<tr><td colspan=6 style='color:#64748b;text-align:center;padding:14px'>No scalps yet.</td></tr>"
+        opn_html = "".join(f"<tr><td style='font-weight:700'>{esc(o['symbol'])}</td><td>{'BUY' if o['side']==1 else 'SELL'}</td><td>{fp(o['entry'])}</td><td>{fp(o['sl'])}</td><td>{fp(o['tp'])}</td></tr>" for o in opn) or "<tr><td colspan=5 style='color:#7c6fa3;text-align:center;padding:14px'>No open scalps.</td></tr>"
+        rows = "".join(f"<tr><td style='color:#b4a7d6'>{esc(str(r.get('closed',''))[5:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td><span class='pill {'pill-win' if r['r']>0 else 'pill-loss'}'>{esc(r['reason'])}</span></td><td>{r['r']:+.2f}R</td><td style='font-weight:700;color:{_col(r['pnl'])}'>{_money(r['pnl'])}</td></tr>" for r in reversed(jr[-8:])) or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:20px'>No scalps yet.</td></tr>"
         last = st.get("last_scan"); g = st.get("guard") or {}
         paused = g.get("pause_until", 0) > time.time()
-        status = ("🟢 ON" if us["enabled"] else "⚪ OFF - turn it on in A45 Settings")
-        warn = "" if tg else alert("Your Telegram is not linked yet - <a href='/link-telegram' style='color:#93c5fd'>link it</a> so Agent 45 can send you scalps (it uses the same Telegram as Agent 35).", "error")
+        status = "🔒 Still testing" if LOCKED else ("🟢 ON" if us["enabled"] else "⚪ OFF")
+        warn = "" if tg else alert("Your Telegram is not linked yet - <a href='/link-telegram' style='color:#d8b4fe'>link it</a> so Agent 45 can send you scalps (it uses the same Telegram as Agent 35).", "error")
         pw = "<div style='color:#fbbf24;font-size:11px;margin-top:6px'>🛑 Protection pause: the bot is holding back new scalps after a losing run.</div>" if paused else ""
-        content = f"""<div style='max-width:1100px;margin:0 auto;padding:14px'>{warn}
+        is_admin = email == "admin@agent35.com"
+        admin_link = "<a href='/creator' class='btn-secondary' style='background:#f59e0b;color:white;font-weight:700;border-color:#f59e0b'>👑 Creator Panel</a>" if is_admin else ""
+        pc = lambda t, v: f"<div><div style='font-size:9px;color:#7c6fa3'>{t}</div><div style='font-weight:700;font-size:12px;color:{_col(v)}'>{_money(v)}</div></div>"
+        content = f"""<div style='max-width:1600px;margin:0 auto;padding:14px 14px 0'>{warn}</div>
 <div class='main'>
-<div class='card'><div class='card-title'>Agent 45 status</div><div class='card-value'>{status}</div><div class='card-sub'>Pairs: {esc(', '.join(us['symbols']))}<br>Last scan: {esc(str(last or 'never')[:19].replace('T',' '))} UTC<br>{esc(_feed_note())}</div>{pw}</div>
-<div class='card'><div class='card-title'>Scalp account (separate from Agent 35)</div><div class='card-value'>${us['balance']:,.0f}</div><div class='card-sub'>Risk {us['risk_pct']:g}% per scalp · max {us['max_per_day']} signals/day</div></div>
-<div class='card'><div class='card-title'>Today</div><div class='card-value' style='color:{'#10b981' if s_today['pnl']>=0 else '#ef4444'}'>${s_today['pnl']:+,.2f}</div><div class='card-sub'>{s_today['n']} scalps · {s_today['net_r']:+.2f}R</div></div>
-<div class='card'><div class='card-title'>All time</div><div class='card-value'>{s_all['n']} scalps · {s_all['win']:.0f}% WR</div><div class='card-sub'>{s_all['net_r']:+.2f}R · ${s_all['pnl']:+,.2f}</div></div>
+<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{_col(s_all['pnl'])}'>{_money(s_all['pnl'])}</div><div style='background:#0e0820;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'>{pc('TODAY', per['today'])}{pc('WEEK', per['week'])}{pc('MONTH', per['month'])}{pc('YEAR', per['year'])}</div><div class='card-sub'>⚡ SCALP MODE - in and out within an hour<br>Net result: {s_all['net_r']:+.2f}R</div></div>
+<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}<br>Status: {status}<br>Last scan: {esc(str(last or 'never')[:19].replace('T',' '))} UTC</div>{pw}</div>
+<div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>${us['balance']:,.0f}</div><div class='card-sub'>Risk: {us['risk_pct']:g}% per scalp • Max {us['max_per_day']} signals/day<br>Pairs: {esc(', '.join(us['symbols']))}<br>Separate from your Agent 35 account<br><a href='/a45/settings' style='color:#c084fc;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
+<div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/a45/signals' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/a45/export' class='btn-secondary'>📥 Export Journal CSV</a><a href='/a45/clear' class='btn-secondary' style='color:#ef4444'>Clear Open Scalps ({len(opn)})</a>{admin_link}</div></div>
 </div>
-<div class='table-card'><h3 style='margin:0 0 10px;font-size:14px'>Open scalps</h3><table><tr><th>Pair</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th></tr>{opn_html}</table></div>
-<div class='table-card' style='margin-top:12px'><h3 style='margin:0 0 10px;font-size:14px'>Recent scalps</h3><table><tr><th>Closed (UTC)</th><th>Pair</th><th>Side</th><th>Exit</th><th>R</th><th>P/L</th></tr>{rows}</table></div>
-<p style='color:#64748b;font-size:11px;line-height:1.5;margin-top:12px'>Agent 45 sends signals only - it never places orders. Scalps are in and out within minutes, so act fast and skip any scalp whose price has already moved. Trading costs (spread/fees) decide whether scalping pays. Not financial advice.</p></div>"""
+<div style='max-width:1600px;margin:0 auto;padding:0 14px 14px'>
+<div class='table-card'><h3 style='margin:0 0 10px;font-size:14px;font-weight:800'>Open scalps</h3><table><tr><th>Pair</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th></tr>{opn_html}</table></div>
+<div class='table-card' style='margin-top:12px'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px'><h3 style='margin:0;font-size:14px;font-weight:800'>Recent Activity - ⚡ SCALP MODE</h3><span style='font-size:11px;color:#b4a7d6;background:#0e0820;padding:5px 10px;border-radius:20px'>{wins}W / {losses}L • {s_all['win']:.0f}% WR</span></div><table><tr><th>Closed (UTC)</th><th>Pair</th><th>Side</th><th>Exit</th><th>R</th><th>P/L</th></tr>{rows}</table></div>
+<p style='color:#7c6fa3;font-size:11px;line-height:1.5;margin-top:12px'>{esc(_feed_note())} Agent 45 sends signals only - it never places orders. Scalps are in and out within minutes to an hour, so act fast and skip any scalp whose price has already moved. Trading costs (spread/fees) decide whether scalping pays, so Agent 45 skips setups where costs are too big. Not financial advice.</p></div>"""
         return layout(content, "A45 Dashboard")
 
     @app.route("/a45/journal")
     def a45_journal():
         if not _me(): return redirect("/login")
-        jr = user_journal(ctx, _me()); s = _stats(jr)
-        rows = "".join(f"<tr><td style='color:#94a3b8'>{esc(str(r.get('closed',''))[:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td>{fp(r['fill'])}</td><td>{fp(r['exit'])}</td><td>{esc(r['reason'])}</td><td>{r['r']:+.2f}R</td><td style='font-weight:700'>${r['pnl']:+,.2f}</td></tr>" for r in reversed(jr[-300:])) or "<tr><td colspan=8 style='color:#64748b;text-align:center;padding:14px'>No scalps yet.</td></tr>"
-        content = f"""<div style='max-width:1100px;margin:0 auto;padding:14px'><div class='card'><div class='card-title'>Agent 45 journal</div><div class='card-value'>{s['n']} scalps · {s['win']:.0f}% WR · {s['net_r']:+.2f}R · ${s['pnl']:+,.2f}</div></div>
-<div class='table-card' style='margin-top:12px'><table><tr><th>Closed (UTC)</th><th>Pair</th><th>Side</th><th>Fill</th><th>Exit</th><th>Result</th><th>R</th><th>P/L</th></tr>{rows}</table></div></div>"""
+        jr = user_journal(ctx, _me()); period = request.args.get("period", "all"); n = datetime.now(UTC)
+        today = n.strftime("%Y-%m-%d"); wk = (n - timedelta(days=n.weekday())).strftime("%Y-%m-%d")
+        def keep(r):
+            d = str(r.get("closed", ""))[:10]
+            return (period == "today" and d == today) or (period == "week" and d >= wk) or (period == "month" and d.startswith(n.strftime("%Y-%m"))) or (period == "year" and d.startswith(n.strftime("%Y"))) or period not in ("today", "week", "month", "year")
+        fl = [r for r in jr if keep(r)]; s = _stats(fl); per = _periods(jr)
+        rows = "".join(f"<tr><td style='color:#b4a7d6'>{esc(str(r.get('closed',''))[:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td>{fp(r['fill'])}</td><td>{fp(r['exit'])}</td><td><span class='pill {'pill-win' if r['r']>0 else 'pill-loss'}'>{esc(r['reason'])}</span></td><td>{r['r']:+.2f}R</td><td style='font-weight:700;color:{_col(r['pnl'])}'>{_money(r['pnl'])}</td></tr>" for r in reversed(fl[-300:])) or "<tr><td colspan=8 style='color:#7c6fa3;text-align:center;padding:20px'>No scalps yet.</td></tr>"
+        def chip(k, label): return f"<a href='/a45/journal?period={k}' style='padding:7px 14px;border-radius:20px;text-decoration:none;font-size:11px;font-weight:600;{'background:var(--accent);color:white;border:1px solid var(--accent)' if period==k or (k=='all' and period not in ('today','week','month','year')) else 'background:var(--panel-2);border:1px solid var(--border);color:var(--muted-2)'}'>{label}</a>"
+        card = lambda t, v, c=None: f"<div class='card'><div class='card-title'>{t}</div><div class='card-value' style='font-size:18px;{'color:'+c if c else ''}'>{v}</div></div>"
+        content = f"""<div style='max-width:1400px;margin:0 auto;padding:14px'>
+<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px'><h1 style='font-size:20px;font-weight:900;margin:0'>⚡ Journal - Agent 45 scalps</h1><a href='/a45/export' class='btn-secondary' style='margin:0;display:inline-block'>Export CSV</a></div>
+<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:14px 0'>{card('Today', _money(per['today']), _col(per['today']))}{card('This Week', _money(per['week']), _col(per['week']))}{card('This Month', _money(per['month']), _col(per['month']))}{card('Shown', f"{s['n']} • {s['win']:.0f}% WR • {s['net_r']:+.2f}R")}</div>
+<div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px'>{chip('all','All')}{chip('today','Today')}{chip('week','Week')}{chip('month','Month')}{chip('year','Year')}</div>
+<div class='table-card'><table><tr><th>Closed (UTC)</th><th>Pair</th><th>Side</th><th>Fill</th><th>Exit</th><th>Result</th><th>R</th><th>P/L</th></tr>{rows}</table></div></div>"""
         return layout(content, "A45 Journal")
+
+    @app.route("/a45/export")
+    def a45_export():
+        if not _me(): return redirect("/login")
+        import io, csv
+        from flask import Response
+        out = io.StringIO(); w = csv.writer(out); w.writerow(["Closed (UTC)", "Symbol", "Side", "Fill", "Exit", "Result", "R", "PnL"])
+        for r in user_journal(ctx, _me()): w.writerow([str(r.get("closed", ""))[:16].replace("T", " "), r["symbol"], "BUY" if r["side"] == 1 else "SELL", r["fill"], r["exit"], r["reason"], r["r"], r["pnl"]])
+        return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment;filename=agent45_journal.csv"})
+
+    @app.route("/a45/clear")
+    def a45_clear():
+        if not _me(): return redirect("/login")
+        email = _me(); st = ctx.load_json(ctx.STATE, dict) or {}; n = 0
+        for sid, o in list((st.get("open") or {}).items()):
+            keep = [r for r in o["recipients"] if r["email"] != email]
+            if len(keep) != len(o["recipients"]): n += 1
+            if keep: o["recipients"] = keep
+            else: st["open"].pop(sid, None)
+        ctx.save_json(ctx.STATE, st)
+        return redirect("/a45")
+
+    _SIG_CACHE = {}
+    @app.route("/a45/signals")
+    def a45_signals():
+        if not _me(): return redirect("/login")
+        email = _me(); us = get_settings(ctx, email); st = ctx.load_json(ctx.STATE, dict) or {}; now = time.time()
+        rows = ""; used_credit = 0
+        bs = _BUDGET() if _BUDGET else {}
+        day0 = datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%d"); calls = st.setdefault("calls", {})
+        day_left = int(bs.get("daily_limit", 800) * A45_DAILY_SHARE) - calls.get(day0, 0)
+        for n in us["symbols"]:
+            sc = SYM.get(n)
+            if not sc: continue
+            if not market_open(n, now):
+                rows += f"<tr><td style='font-weight:700'>{esc(n)}</td><td colspan=5 style='color:#7c6fa3'>Market closed - Agent 45 scans again when it opens</td></tr>"; continue
+            hit = _SIG_CACHE.get(n)
+            if hit and now - hit[0] < 60: cs = hit[1]; err = None
+            elif day_left - used_credit <= 0: cs, err = (hit[1] if hit else None), "Agent 45's share of today's data credits is used"
+            else:
+                try: cs = fetch_candles(sc); _SIG_CACHE[n] = (now, cs); used_credit += 1; err = None
+                except Exception as e: cs, err = (hit[1] if hit else None), str(e)[:90]
+            if not cs or len(cs) < 60:
+                rows += f"<tr><td style='font-weight:700'>{esc(n)}</td><td colspan=5 style='color:#fbbf24'>No data right now{(' - ' + esc(err)) if err else ''}</td></tr>"; continue
+            ex = explain(cs, cost_pct_for(n, cs[-1][4]))
+            blk = news_blocked(st, sc, now)
+            bias = {1: "🟢 Up", -1: "🔴 Down", 0: "⚪ Flat"}[ex["bias"]]; trend = "🟢 Up" if ex["trend"] > 0 else "🔴 Down"
+            rsi_txt = "-" if ex["rsi"] is None else f"{ex['rsi']:.0f}"
+            cf = f"{ex['cost_frac']*100:.0f}% of stop" if ex["cost_frac"] is not None else "-"
+            if blk: act = f"<span style='color:#fbbf24;font-size:11px'>📰 News pause: {esc(blk)}</span>"
+            elif ex["side"]: act = f"<span class='pill pill-win'>✅ {'BUY' if ex['side']==1 else 'SELL'} ready</span>"
+            else: act = f"<span style='color:#7c6fa3;font-size:11px;white-space:normal;display:inline-block;max-width:380px;line-height:1.35'>{esc(ex['reason'])}</span>"
+            rows += f"<tr><td style='font-weight:700'>{esc(n)}<div style='font-size:9px;color:#7c6fa3'>{fp(ex['price'])}</div></td><td>{bias}</td><td>{trend}</td><td>{rsi_txt}</td><td>{cf}</td><td>{act}</td></tr>"
+        if used_credit:
+            calls[day0] = calls.get(day0, 0) + used_credit; ctx.save_json(ctx.STATE, st)
+        note = alert("🔒 Agent 45 is still being tested - this page shows what it sees right now, but it will not send you signals yet.", "info") if LOCKED else ""
+        content = f"""<div style='max-width:1600px;margin:0 auto;padding:14px'>{note}
+<div class='table-card'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px'><div><h2 style='font-size:16px;font-weight:800;margin:0'>⚡ Scalp Scan - your Agent 45 pairs</h2><p style='font-size:11px;color:#7c6fa3;margin:4px 0 0'>Live 1-minute check of the pairs you picked in A45 Settings. A scalp fires only when every check passes. Refreshes data at most once a minute per pair.</p></div><a href='/a45/signals' style='background:var(--panel-2);border:1px solid var(--border);color:white;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:11px'>↻ Refresh</a></div>
+<table><tr><th>Pair</th><th>5m trend</th><th>1m trend</th><th>RSI</th><th>Cost</th><th>Status</th></tr>{rows or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:20px'>Pick pairs in A45 Settings.</td></tr>"}</table>
+<p style='font-size:11px;color:#7c6fa3;margin-top:10px'>{esc(_feed_note())}</p></div></div>"""
+        return layout(content, "A45 All Signals")
 
     @app.route("/a45/settings", methods=["GET", "POST"])
     def a45_settings():
         if not _me(): return redirect("/login")
         email = _me(); msg = ""
-        if request.method == "POST":
+        if request.method == "POST" and not LOCKED:
             ns = {"enabled": request.form.get("enabled") == "yes", "balance": request.form.get("balance", 1000), "risk_pct": request.form.get("risk_pct", 1),
                   "max_per_day": request.form.get("max_per_day", 20), "symbols": [x for x in request.form.getlist("symbols") if x in SYM]}
             tmp = {**DEFAULT_SETTINGS, **ns}
@@ -587,15 +711,16 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
             tmp["symbols"] = tmp["symbols"][:A45_MAX_SYMBOLS_PER_USER] or list(DEFAULT_SETTINGS["symbols"])
             save_settings(ctx, email, tmp); msg = alert("Saved ✅ (these settings only affect Agent 45 - your Agent 35 settings are untouched).", "success")
         us = get_settings(ctx, email)
+        if LOCKED: msg = alert("🔒 Agent 45 is still being tested and tuned, so it cannot be switched on yet. Your Agent 35 signals are not affected.", "error")
         boxes = "".join(f"<label style='display:flex;gap:8px;align-items:center;margin:6px 0'><input type='checkbox' name='symbols' value='{s['name']}' {'checked' if s['name'] in us['symbols'] else ''}> {esc(s['label'])}</label>" for s in SYMBOLS)
-        inp = "width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b;box-sizing:border-box"
+        inp = "width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0e0820;color:white;border:1px solid #2d1f52;box-sizing:border-box"
         content = f"""<div style='max-width:640px;margin:0 auto;padding:14px'>{msg}
-<form method='POST'>
+<form method='POST'><fieldset {'disabled' if LOCKED else ''} style='border:0;padding:0;margin:0;opacity:{0.5 if LOCKED else 1}'>
 <div class='card'><div class='card-title'>Agent 45 scalping</div><select name='enabled' style='{inp}'><option value='no' {'selected' if not us['enabled'] else ''}>⚪ Off</option><option value='yes' {'selected' if us['enabled'] else ''}>⚡ On - send me scalps on Telegram</option></select></div>
-<div class='card'><div class='card-title'>Scalp account size (USD)</div><input name='balance' type='number' step='1' min='10' value='{us['balance']:g}' style='{inp}'><div style='font-size:11px;color:#94a3b8;margin-top:6px'>Separate from your Agent 35 account. Used for lot sizing in Agent 45 messages.</div></div>
-<div class='card'><div class='card-title'>Risk per scalp (%)</div><input name='risk_pct' type='number' step='0.1' min='0.1' max='5' value='{us['risk_pct']:g}' style='{inp}'></div>
-<div class='card'><div class='card-title'>Max scalp signals per day</div><input name='max_per_day' type='number' min='1' max='50' value='{us['max_per_day']}' style='{inp}'></div>
-<div class='card'><div class='card-title'>Pairs (same list as Agent 35 - pick up to {A45_MAX_SYMBOLS_PER_USER})</div><div style='display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:2px 10px'>{boxes}</div><div style='font-size:11px;color:#94a3b8;margin-top:8px'>Every pair uses one data credit per minute, so the number of pairs is limited. Scalps are only produced while the market is open.</div></div>
-<button type='submit' style='width:100%;padding:14px;border:0;border-radius:12px;background:#10b981;color:white;font-weight:800;margin-top:8px'>Save Agent 45 settings</button></form>
-<p style='font-size:11px;color:#64748b;margin-top:12px'>Telegram is shared with Agent 35 - <a href='/link-telegram' style='color:#93c5fd'>manage link</a>.</p></div>"""
+<div class='card' style='margin-top:12px'><div class='card-title'>Scalp account size (USD)</div><input name='balance' type='number' step='1' min='10' value='{us['balance']:g}' style='{inp}'><div style='font-size:11px;color:#b4a7d6;margin-top:6px'>Separate from your Agent 35 account. Used for lot sizing in Agent 45 messages.</div></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Risk per scalp (%)</div><input name='risk_pct' type='number' step='0.1' min='0.1' max='5' value='{us['risk_pct']:g}' style='{inp}'></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Max scalp signals per day</div><input name='max_per_day' type='number' min='1' max='50' value='{us['max_per_day']}' style='{inp}'></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Pairs (same list as Agent 35 - pick up to {A45_MAX_SYMBOLS_PER_USER})</div><div style='display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:2px 10px'>{boxes}</div><div style='font-size:11px;color:#b4a7d6;margin-top:8px'>Gold is the default: in testing it was the only pair where trading costs are small enough for scalping to pay. Other pairs will rarely signal because their spreads are too big for a scalp. Every pair uses one data credit per minute.</div></div>
+<button type='submit' style='width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:white;font-weight:800;margin-top:12px'>Save Agent 45 settings</button></fieldset></form>
+<p style='font-size:11px;color:#7c6fa3;margin-top:12px'>Telegram is shared with Agent 35 - <a href='/link-telegram' style='color:#d8b4fe'>manage link</a>.</p></div>"""
         return layout(content, "A45 Settings")
