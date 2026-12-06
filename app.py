@@ -360,8 +360,9 @@ def maybe_send_pause_notice(email, chat_id, why):
 
 def get_user_settings(email):
     settings = load_json(SETTINGS_FILE, dict)
-    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False}
+    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False,"one_per_group":True,"smart_sizing":True}
     s = settings.get(email, default)
+    if email in settings and "smart_sizing" not in s: s["smart_sizing"] = False      # existing users keep their exact risk until they opt in
     for k,v in default.items():
         if k not in s: s[k]=v
     if "trading_method" in s: s.pop("trading_method",None)
@@ -577,6 +578,12 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
     if not is_test and get_daily_signal_count(email) >= MAX_SIGNALS_PER_DAY:
         return False, {"error": "daily signal cap reached"}
 
+    size_note = ""
+    if user_settings.get("smart_sizing") and not is_test:
+        _base = float(user_settings.get("risk_percent", 1) or 1); _adj = smart_risk_percent(symbol, _base)
+        if abs(_adj - _base) > 1e-9:
+            user_settings = {**user_settings, "risk_percent": _adj}
+            size_note = f"\n\n📐 Smart sizing: {symbol} risk is {_adj:g}% (your setting is {_base:g}%) because {'gold has been the strongest pair in testing' if _adj > _base else 'this pair has a thinner edge'}. Turn it off in Settings if you prefer a flat risk."
     rr = user_settings.get('rr_ratio', 2.0); risk_percent = user_settings.get('risk_percent', 1)
     lot = user_settings.get('lot_size', 0.01); lev = user_settings.get('leverage', '1:500')
     acc = user_settings.get('account_size', 142); curr_sym = get_currency_symbol(user_settings.get("currency","ZAR"))
@@ -592,7 +599,7 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
 
     signal_id = generate_signal_id()
     smooth_on = bool(user_settings.get("smooth_mode")) and tm is not None
-    footer = ""
+    footer = size_note
     if r.get("learn_note"): footer += f"\n\n{r['learn_note']}"
     if r.get("fast"): footer += "\n\n⚡ FAST 1:1 TRADE: this setup has little room to a bigger target, so it aims for just 1R. Quicker and wins more often, but each win is smaller. It does not follow your reward-ratio setting."
     if smooth_on:
@@ -642,6 +649,24 @@ def user_has_open_or_pending(email, symbol):
     if any(v.get("email")==email and v.get("symbol")==symbol for v in pending.values()):
         return True
     return False
+
+CORR_GROUPS = [{"SPX500","US30","NAS100","GER40","UK100","FRA40","ESP35","ITA40","JPN225","AUS200"}]   # the US/world indices move together: in the backtest 66 of 118 index trades overlapped another one
+
+SMART_SIZE = {"XAUUSD": 1.5, "BTCUSD": 0.5}   # risk multiplier by pair, from the backtest edge per trade: gold +0.78R, SPX500/NAS100 +0.25R, US30 +0.06R, BTCUSD +0.07R (5-10x less than gold)
+SMART_BOOST_CAP = 3.0                         # a boosted risk never goes above this % (and users already risking more than 2% get no boost)
+
+def smart_risk_percent(symbol, base):
+    m = SMART_SIZE.get(symbol, 1.0)
+    if m > 1.0: return round(min(base * m, SMART_BOOST_CAP), 2) if base <= 2.0 else base
+    return round(base * m, 2)
+
+def correlated_open_trade(email, symbol):
+    """If this user already has a TAKEN trade open in the same correlated group (e.g. SPX500 open -> a US30 signal), return that symbol."""
+    grp = next((g for g in CORR_GROUPS if symbol in g), None)
+    if not grp: return None
+    for v in load_json(TRACK_FILE, dict).values():
+        if v.get("email") == email and v.get("symbol") in grp and v.get("symbol") != symbol: return v.get("symbol")
+    return None
 
 def generate_ref_code(email):
     code_file = load_json(REF_CODE_FILE, dict)
@@ -1182,7 +1207,7 @@ def settings_page():
     if not session.get("user"): return redirect("/login")
     email=session.get("user"); is_admin=email=="admin@agent35.com"
     if request.method=="POST":
-        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
+        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","one_per_group":request.form.get("one_per_group")!="no","smart_sizing":request.form.get("smart_sizing")=="yes","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
         save_user_settings(email,new_settings)
         return redirect("/dashboard")
     s=get_user_settings(email)
@@ -1207,6 +1232,8 @@ def settings_page():
 <div class='card'><div class='card-title'>Pullback trades (SMC)</div><select name='pullback_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('pullback_trades',False) else ''}>⚪ Off - only trade WITH the daily bias (recommended)</option><option value='yes' {'selected' if s.get('pullback_trades',False) else ''}>🧪 On - EXPERIMENTAL: also trade the 1H move toward the daily order block (lower win rate in testing)</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Regular mode only. When the daily bias is bullish but the 1H is bearish and falling toward an untaken bullish order block / liquidity (or the reverse), the bot also sends the 1H trade: a SELL when price retests a 1H bearish order block or sweeps premium highs and the 15m turns down, with the take profit at that order block / liquidity. These trades go AGAINST the daily bias for the length of the move, so they are labelled PULLBACK and are riskier than daily-bias trades. Only pairs whose pullbacks have a positive record (currently gold, BTC and SPX500 in testing) are sent, and only with a target within 4R. Turn off to trade only with the daily bias.</div></div>
 </div>
 <div class='card'><div class='card-title'>Trades bigger than my risk</div><select name='allow_over_risk' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('allow_over_risk',False) else ''}>🛡️ Off - only send trades within my risk % (recommended)</option><option value='yes' {'selected' if s.get('allow_over_risk',False) else ''}>⚠️ On - also send trades that risk MORE than my risk %</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Some setups have a stop so wide that even the smallest lot (0.01) risks more than your risk % - common on gold, indices and crypto with a small account. Off: those trades are skipped (you get one short notice a day). On: they are sent with a clear HIGH RISK warning showing the real % you would risk, and you decide whether to take them.</div></div>
+<div class='card'><div class='card-title'>Correlated trades</div><select name='one_per_group' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('one_per_group',True) else ''}>🛡️ One at a time - SPX500, US30 and NAS100 count as one trade (recommended)</option><option value='no' {'selected' if not s.get('one_per_group',True) else ''}>⚪ Allow several index trades together</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>The US indices move almost together, so three open index trades are really one bet three times as big. In the backtest, one-at-a-time cut the worst drawdown from 13% to 5% for only 5% less profit.</div></div>
+<div class='card'><div class='card-title'>Smart position sizing</div><select name='smart_sizing' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('smart_sizing',False) else ''}>📐 On - gold risks 1.5x your setting (max 3%), BTCUSD half</option><option value='no' {'selected' if not s.get('smart_sizing',False) else ''}>⚪ Off - the same risk % on every pair</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Gold made about 0.78R per trade in testing against 0.06-0.25R for the other pairs, so it earns a bigger share of your risk. In the backtest this gave +79% instead of +61% with a similar worst drawdown (6.7% vs 7.3%). Only applies if your risk setting is 2% or lower.</div></div>
 <div class='card'><div class='card-title'>Fast 1:1 trades</div><select name='fast_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚡ On - also send quick 1:1 trades</option><option value='no' {'selected' if not s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚪ Off - only trades that reach my reward ratio</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Some good setups have too little room for your reward ratio (for example 1:3). With this on, they are still sent with a 1R target instead of being skipped. They are marked FAST 1:1 in the message. Testing found only about 1 such setup a month, so it changes little either way.</div></div>
 <div class='card'><div class='card-title'>Market-shift alert - close before a reversal</div><select name='shift_guard' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('shift_guard',True) else ''}>🛡️ On - warn me to close when the market turns</option><option value='no' {'selected' if not s.get('shift_guard',True) else ''}>⚪ Off - I only close at TP/SL</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>When a trade you TOOK has run about 70% of the way to the target and then price turns (for example on news) and gives back almost all of that profit, the bot tells you to close it now. Example: a 3R target, price reaches +2.5R, then falls back near your entry - you get a CLOSE NOW message and the journal records the trade closed at that price. In testing it raised the win rate (41% to 47%) with the same total profit, but cuts a few trades that would have recovered to the target.</div></div>
 <div class='card'><div class='card-title'>Smooth mode - protect your profits</div><select name='smooth_mode' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('smooth_mode',False) else ''}>⚪ Off - I manage my own stop</option><option value='yes' {'selected' if s.get('smooth_mode',False) else ''}>🔒 On - tell me when to move my stop</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>When ON, the bot messages you while a trade you TOOK is running: at +1R it tells you to move your stop to breakeven, and when price is about 80% of the way to the target it tells you to lock in profit (for a 3R target: at +2.4R move your stop to +1.2R, so a normal pullback does not shake you out). More trades finish at breakeven or a small win instead of a full loss, at the cost of sometimes giving back part of a big winner. Follow the messages for the results shown in your journal to be accurate. <a href='/pair-learning' style='color:#3b82f6'>See what the bot has learned about each pair</a>.</div></div>
@@ -3094,6 +3121,12 @@ def cron_scan():
                             skipped.append(f"{email}:{sym} HELD_BY_PAIR_LEARNING: {_why_f}"); week_events.append((email, "learning", f"{sym}|{_today_u}"))
                             if sym in seen_analysis: seen_analysis[sym]["reason"] = f"SETUP FOUND BUT HELD BACK by pair learning: {_why_f}"
                             maybe_send_learning_notice(email, chat_id, sym, _kind + "-F", _why_f); continue
+                if user_settings.get("one_per_group", True):
+                    _cor = correlated_open_trade(email, sym)
+                    if _cor:
+                        skipped.append(f"{email}:{sym} CORRELATED_WITH_OPEN_{_cor}")
+                        if sym in seen_analysis: seen_analysis[sym]["reason"] = f"SETUP FOUND but you already have {_cor} open - {sym} moves with it, so stacking them would double the same bet"
+                        continue
                 ok, info = dispatch_signal_to_user(email, chat_id, sym, r, user_settings)
                 if ok: sent.append(f"{email}:{sym}"); week_events.append((email, "sent", f"{sym}|{datetime.utcnow().strftime('%Y%m%d%H%M')}"))
                 else:
