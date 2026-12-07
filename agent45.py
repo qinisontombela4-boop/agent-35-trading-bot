@@ -29,7 +29,7 @@ METALS_ENERGY = ("XAU", "XAG", "XTI", "XBR")
 INDICES = ("US30", "NAS100", "SPX500", "GER40", "UK100", "FRA40", "ESP35", "ITA40", "JPN225", "AUS200")
 SYMBOLS = []; SYM = {}
 _EST_SPREAD = None; _GET_VALUES = None; _BUDGET = None
-LOCKED = os.getenv("A45_LOCKED", "on").lower() != "off"      # Agent 45 is still being tested: nobody can switch it on (set A45_LOCKED=off on Render to unlock)
+LOCKED = os.getenv("A45_LOCKED", "off").lower() == "on"      # Agent 45 is in its live test period (December): users opt in from the Agent 45 Settings page. Set A45_LOCKED=on on Render to lock it again
 A45_MAX_SYMBOLS_PER_USER = int(os.getenv("A45_MAX_SYMBOLS_PER_USER", "4"))
 A45_MIN_SHARE = float(os.getenv("A45_MIN_SHARE", "0.5"))      # share of the Twelve Data per-minute budget Agent 45 may use
 A45_DAILY_SHARE = float(os.getenv("A45_DAILY_SHARE", "0.4"))  # share of the daily credits Agent 45 may use (the rest stays for Agent 35)
