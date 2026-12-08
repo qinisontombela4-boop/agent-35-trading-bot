@@ -177,6 +177,7 @@ HEADSUP_FILE = os.path.join(BASE_DIR, "headsup_sent.json")            # "price i
 SHADOW_FILE = os.path.join(BASE_DIR, "shadow_trades.json")            # private "paper" copies of every engine signal, used only to learn how each pair behaves
 PAIR_STATS_FILE = os.path.join(BASE_DIR, "pair_stats.json")           # what the bot has learned per pair (resolved shadow results, in R)
 WEEKLOG_FILE = os.path.join(BASE_DIR, "weekly_log.json")              # per user, this week's sent signals and the setups the bot looked at but held back (for the Friday summary)
+SMOOTH_DONE_FILE = os.path.join(BASE_DIR, "smooth_resolved.json")      # trades the tracker closed at a moved stop (BE / locked profit): lets a late "I kept my original stop" tap correct the journal
 TG_LINK_FILE = os.path.join(BASE_DIR, "tg_link_tokens.json")          # one-tap Telegram link tokens (30 min, single use)
 
 ALL_SYMBOLS = ["EURUSD","GBPUSD","USDJPY","USDCHF","AUDUSD","USDCAD","NZDUSD","EURJPY","GBPJPY","EURGBP","AUDJPY","CADJPY","CHFJPY","EURCHF","GBPCHF","EURAUD","GBPAUD","EURCAD","GBPCAD","EURNZD","GBPNZD","AUDNZD","AUDCAD","NZDCAD","AUDCHF","NZDJPY","XAUUSD","XAGUSD","XTIUSD","XBRUSD","US30","NAS100","SPX500","GER40","UK100","FRA40","ESP35","ITA40","JPN225","AUS200","BTCUSD","ETHUSD","SOLUSD","BNBUSD","XRPUSD","ADAUSD","DOGEUSD","DOTUSD","AVAXUSD","LINKUSD","MATICUSD","LTCUSD"]
@@ -2038,6 +2039,34 @@ def telegram_status():
     html = _diagnostics_html(telegram_diagnostics(chat_id))
     return pro_layout(f"<div style='max-width:700px;margin:40px auto'><div class='card'><h2 style='font-size:15px'>Telegram connection check</h2>{html}<div style='display:flex;gap:8px;margin-top:14px'><a href='/test-telegram' style='background:#10b981;color:white;padding:10px 16px;border-radius:10px;text-decoration:none;font-weight:700'>Send test signal</a><a href='/link-telegram' style='background:#1e293b;border:1px solid #334155;color:white;padding:10px 16px;border-radius:10px;text-decoration:none'>Re-link chat</a></div></div></div>","Dashboard", is_admin=email=="admin@agent35.com")
 
+def _reopen_kept(sid, sd):
+    """The tracker already closed this trade at the moved (breakeven / profit-lock) stop, but the user says they never moved it.
+    Replay the trade against the ORIGINAL stop and target and fix their journal row (or put it back as open if neither level has been hit yet)."""
+    try:
+        ent = dict(sd["entry"]); sym = ent.get("symbol"); sl = float(ent["sl"]); tp = float(ent["tp"])
+        opened = _safe_dt(ent.get("time", "")); hrs = ((datetime.now() - opened).total_seconds() / 3600) if opened else 24
+        iv, n = ("1h", int(min(5000, hrs + 6))) if hrs >= 24 else ("15min", int(min(5000, max(30, hrs * 4 + 8))))
+        candles = eng.get_values(sym, iv, n)[0]
+        if not candles: return "I couldn't load prices right now to re-check it - tap the button again in a minute."
+        outcome, px = check_trade_outcome(ent, candles, sl, tp)
+        risk_amt = float(ent.get("risk_amt", 0) or 0); rr = float(ent.get("rr", 2.5) or 2.5)
+        journal = load_json(JOURNAL_FILE, list); row = None
+        for j in reversed(journal):
+            if j.get("email") == sd.get("email") and j.get("symbol") == sym and j.get("time") == sd.get("jtime") and j.get("status") in ("BE", "WIN"): row = j; break
+        if row is None: return "That result is no longer in your journal, so there is nothing to correct."
+        sdone = load_json(SMOOTH_DONE_FILE, dict)
+        if outcome:
+            pnl = round(risk_amt * rr, 2) if outcome == "WIN" else round(-risk_amt, 2)
+            row.update({"status": outcome, "pnl": pnl, "result": f"Corrected: you kept your original stop - {outcome} @ {px}"})
+            save_json(JOURNAL_FILE, journal); sdone.pop(sid, None); save_json(SMOOTH_DONE_FILE, sdone)
+            return f"↩️ Corrected - with your original stop this trade was a {outcome} ({pnl:+.2f}). Your journal now shows that."
+        journal.remove(row); save_json(JOURNAL_FILE, journal)
+        ent["kept_original"] = True; trk = load_json(TRACK_FILE, dict); trk[sid] = ent; save_json(TRACK_FILE, trk)
+        sdone.pop(sid, None); save_json(SMOOTH_DONE_FILE, sdone)
+        return f"↩️ Corrected - price has not hit your original stop or target yet, so {sym} is open again and tracked on the original levels."
+    except Exception as e:
+        print(f"[REOPEN KEPT] {e}", file=sys.stderr); return "Something went wrong re-checking that trade - nothing was changed."
+
 @app.route("/telegram/webhook", methods=["POST"])
 def telegram_webhook():
     # FIXED: this endpoint had no authenticity check at all — anyone who
@@ -2172,6 +2201,23 @@ def telegram_webhook():
                 save_json(JOURNAL_FILE, _trim_journal(journal))
                 text=f"SKIP {entry['symbol']}"
 
+        elif cb_data.startswith("MOVED_") or cb_data.startswith("KEPT_"):
+            sid = cb_data.split("_", 1)[1]; kept = cb_data.startswith("KEPT_")
+            trk = load_json(TRACK_FILE, dict); tr = trk.get(sid)
+            if tr:
+                if str(tr.get("chat_id")) != str(chat_id) or not owner_email or tr.get("email") != owner_email: text = "This trade isn't yours."
+                elif kept:
+                    tr["kept_original"] = True; trk[sid] = tr; save_json(TRACK_FILE, trk)
+                    text = f"↩️ Got it - {tr.get('symbol')} stays on your ORIGINAL stop {tr.get('sl')} and target {tr.get('tp')}. Your journal will follow that, not the breakeven stop."
+                else:
+                    tr["kept_original"] = False; trk[sid] = tr; save_json(TRACK_FILE, trk)
+                    text = f"✅ Got it - {tr.get('symbol')} is tracked with your moved stop."
+            else:
+                sd = load_json(SMOOTH_DONE_FILE, dict).get(sid)
+                if not sd or sd.get("email") != owner_email or str((sd.get("entry") or {}).get("chat_id")) != str(chat_id): text = "That trade is no longer open."
+                elif not kept: text = "✅ Noted - the journal already shows it closed at your moved stop."
+                else:
+                    text = _reopen_kept(sid, sd)
         elif cb_data.startswith("CLOSE_"):
             sid = cb_data.split("_", 1)[1]
             tr = load_json(TRACK_FILE, dict).get(sid)
@@ -2603,8 +2649,8 @@ def cron_track_check():
         if not candles:
             continue
         mres = None
-        if entry.get("smooth") and tm is not None:
-            # SMOOTH MODE: replay the candles with the stop-tightening stages (breakeven at +1R, profit lock near the target)
+        if entry.get("smooth") and tm is not None and not entry.get("kept_original"):
+            # SMOOTH MODE (unless the user tapped "I kept my original stop" - then their real trade runs to the ORIGINAL stop/target): replay the candles with the stop-tightening stages (breakeven at +1R, profit lock near the target)
             is_bull_t = "BULLISH" in str(bias).upper()
             mres = tm.manage(entry.get("entry"), sl, tp, is_bull_t, candles, _safe_dt(entry.get("time", "")),
                              lambda k: _safe_dt(str(k.get("time", "")).replace(" ", "T")), smooth=True)
@@ -2615,7 +2661,8 @@ def cron_track_check():
                     rsk = abs(float(entry.get("entry")) - sl); new_sl = float(entry.get("entry")) + d_ * lock * rsk
                     entry["stage"] = mres["stage"]; entry["sl_live"] = new_sl; dirty = True
                     if entry.get("chat_id") and os.getenv("TELEGRAM_BOT_TOKEN"):
-                        telegram_post("sendMessage", {"chat_id": entry["chat_id"], "text": tm.stage_message(sym, is_bull_t, float(entry.get("entry")), new_sl, trig, lock, tp, eng.price_decimals(sym))})
+                        telegram_post("sendMessage", {"chat_id": entry["chat_id"], "text": tm.stage_message(sym, is_bull_t, float(entry.get("entry")), new_sl, trig, lock, tp, eng.price_decimals(sym)) + "\n\nTell me what you did, so your journal matches your real trade:",
+                            "reply_markup": {"inline_keyboard": [[{"text": "✅ I moved my stop", "callback_data": f"MOVED_{signal_id}"}, {"text": "↩️ I kept my original stop", "callback_data": f"KEPT_{signal_id}"}]]}})
                 except Exception as e: print(f"[SMOOTH ALERT] {sym}: {e}", file=sys.stderr)
         else:
             outcome, current = check_trade_outcome(entry, candles, sl, tp)
@@ -2662,6 +2709,12 @@ def cron_track_check():
                 "email": entry.get("email"),
             })
             save_json(JOURNAL_FILE, _trim_journal(journal))
+            if outcome in ("BE", "LOCKED") and entry.get("smooth"):
+                try:
+                    sd = load_json(SMOOTH_DONE_FILE, dict); sd[signal_id] = {"entry": dict(entry), "jtime": now.strftime("%m-%d %H:%M"), "symbol": sym, "email": entry.get("email"), "at": now.isoformat()}
+                    for k_ in sorted(sd, key=lambda k: sd[k].get("at", ""))[:-200]: sd.pop(k_, None)
+                    save_json(SMOOTH_DONE_FILE, sd)
+                except Exception as e: print(f"[SMOOTH DONE] {e}", file=sys.stderr)
             del tracked[signal_id]; dirty = True
             resolved.append({"symbol": sym, "outcome": outcome, "pnl": pnl, "email": entry.get("email")})
             emoji = {"WIN": "✅", "LOCKED": "✅", "BE": "🟰"}.get(outcome, "❌")
