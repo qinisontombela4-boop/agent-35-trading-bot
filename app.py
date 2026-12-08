@@ -2569,12 +2569,32 @@ def cron_news_check():
 
     # ---- score earlier leans against real price moves ----
     scored = run_news_scoring(calls)
+    # AFTER-ACTION: tell each user whose watchlist touches a release how the lean actually did (once per release; only for releases scored in the last 3 hours, so old history is never re-sent)
+    aa_sent = []
+    try:
+        agg = nc.aggregate(calls)
+        for cid_, call_ in calls.items():
+            if call_.get("status") != "scored" or call_.get("after_action_sent"): continue
+            sa = _safe_dt(call_.get("scored_at", ""))
+            call_["after_action_sent"] = True                     # mark first: a half-failed send must never repeat for everyone next run
+            if not sa or (datetime.utcnow() - sa).total_seconds() > 3 * 3600: continue
+            n_ = 0
+            for user_email, tg_info in tg_users.items():
+                chat_id = tg_info.get("chat_id")
+                if not chat_id or not bot: continue
+                wl = set(get_user_settings(user_email).get("symbols", []))
+                if not wl & set(call_.get("symbols", {})): continue
+                txt = nc.after_action_text(call_, agg, wl)
+                if txt and telegram_post("sendMessage", {"chat_id": chat_id, "text": txt}).get("ok"): n_ += 1
+            aa_sent.append({"release": f"{call_['currency']} {call_.get('group')}", "users": n_})
+    except Exception as e:
+        print(f"[NEWS AFTER-ACTION] {e}", file=sys.stderr)
     if json.dumps(calls, sort_keys=True, default=str) != calls_before:
         save_json(NEWS_CALLS_FILE, calls)
 
     save_json(NEWS_ALERTED_FILE, alerted)
     return jsonify({"checked": len(events), "newly_alerted": newly_alerted, "auto_flagged": flagged_total,
-                    "leans_logged": leans_logged, "digests": digests, "scored": scored, "calendar": nc.status_summary()})
+                    "leans_logged": leans_logged, "digests": digests, "scored": scored, "after_action": aa_sent, "calendar": nc.status_summary()})
 
 _HIT_TIME = {}   # id(entry) -> start time of the candle that touched SL/TP (so the journal can show when it really happened)
 _TRACK_CANDLES = {}   # symbol -> (fetched_at, candles, outputsize)
