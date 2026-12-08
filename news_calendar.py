@@ -721,6 +721,39 @@ def track_record_text(agg, group=None):
     return text
 
 
+def after_action_text(call, agg=None, watchlist=None):
+    """Telegram 'after-action' for a scored lean: what price actually did after the release, per pair, and the running track record."""
+    out = call.get("outcome") or {}
+    syms = out.get("symbols") or {}
+    if not syms: return ""
+    prim = out.get("primary")
+    order = ([prim] if prim in syms else []) + [x for x in syms if x != prim]
+    if watchlist:
+        mine = [x for x in order if x in watchlist]
+        order = mine or order
+    icon = {"hit": "✅", "miss": "❌", "flat": "➖", None: "·"}
+    T = datetime.fromisoformat(call["event_time_utc"]) + timedelta(hours=2)          # shown in SAST like the other news messages
+    lines = [f"📋 NEWS AFTER-ACTION — {call['currency']} {call.get('group', '')} (released {T.strftime('%H:%M')} SAST)", "",
+             f"Our lean was: {call.get('view', '')} (a guess, not a signal)", ""]
+    for sym in order[:4]:
+        r = syms[sym]; d = r["dir"]
+        def mv(h):
+            m = r.get(f"move{h}")
+            return "n/a" if m is None else f"{m:+.2f}% {icon[r.get(f'res{h}')]}"
+        lines.append(f"{sym} (lean {d}):  +5min {mv(5)}  ·  +15min {mv(15)}  ·  +60min {mv(60)}")
+    r = syms[order[0]]
+    verdict = {"hit": "✅ The lean was RIGHT at +15 min.", "miss": "❌ The lean was WRONG at +15 min.", "flat": "➖ Price barely moved at +15 min - no verdict."}.get(r.get("res15"), "")
+    if verdict: lines += ["", verdict]
+    m15, m60, sign = r.get("move15"), r.get("move60"), (1 if r["dir"] == "BUY" else -1)
+    if m15 is not None and m60 is not None and abs(m15) >= FLAT_PCT:
+        lines.append("By +60 min the move " + ("continued." if m60 * m15 > 0 and abs(m60) >= abs(m15) else "faded or reversed." if m60 * m15 <= 0 else "had partly given back."))
+    if r.get("mfe15") is not None:
+        lines.append(f"Best move our way in the first 15 min: {r['mfe15']:.2f}% · worst against: {r['mae15']:.2f}%.")
+    if r.get("whipsaw"): lines.append("⚠️ Whipsaw: price swung hard BOTH ways in the first 15 min - that is the news spike that stops traders out.")
+    if agg is not None: lines += ["", track_record_text(agg, call.get("group"))]
+    return "\n".join(lines)
+
+
 def lean_message(lean, agg=None, watchlist=None):
     """Telegram text for a lean. Returns '' if nothing actionable (e.g. none of the
     lean's symbols are on the user's watchlist)."""
