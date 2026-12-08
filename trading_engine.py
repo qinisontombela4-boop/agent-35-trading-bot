@@ -5,7 +5,7 @@ import news_calendar
 
 def get_keys():
     keys=[]
-    for k in ["TWELVE_DATA_API_KEY","TWELVE_DATA_API_KEY_2","TWELVE_DATA_API_KEY_3","TWELVE_DATA_API_KEY_4"]:
+    for k in ["TWELVE_DATA_API_KEY"] + [f"TWELVE_DATA_API_KEY_{i}" for i in range(2, 13)]:   # up to 12 keys: _2 ... _12
         v=os.getenv(k)
         if v: keys.append(v)
     return keys
