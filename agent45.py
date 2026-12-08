@@ -19,6 +19,8 @@ from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
+try: import trade_mgmt as tm          # the same break-even / profit-lock rules Agent 35's Smooth mode uses
+except Exception: tm = None
 
 UTC = timezone.utc
 TF = "1m"; TFM = 1; BIAS_MIN = 5
@@ -85,7 +87,16 @@ NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 SIGNAL_VALID_MIN = 3
 MAX_JOURNAL = 4000
 
-DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD"], "max_per_day": 20}
+SESSION_HOURS_UTC = {"Asia": (0, 9), "London": (8, 17), "New York": (13, 22)}     # identical to Agent 35
+ALL_SESSIONS = list(SESSION_HOURS_UTC)
+# smooth (move-to-breakeven / lock profit) is OFF by default: on 3 months of gold M1 it cut the scalp edge from +11.1R to +3.9R (81 vs 86 trades); users can still switch it on
+DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD"], "max_per_day": 20, "sessions": list(ALL_SESSIONS), "smooth": False}
+
+
+def session_ok(us, now):
+    hr = datetime.fromtimestamp(now, UTC).hour
+    chosen = us.get("sessions") or ALL_SESSIONS
+    return any(SESSION_HOURS_UTC[x][0] <= hr < SESSION_HOURS_UTC[x][1] for x in chosen if x in SESSION_HOURS_UTC)
 
 
 # ═════════════════════════════ INDICATORS (pure python, same maths as pandas ewm(adjust=False)) ═════════════════════════════
@@ -350,12 +361,33 @@ def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.
         f"Valid {SIGNAL_VALID_MIN} min. Skip if price is already {'above' if side == 1 else 'below'} {fp(chase)}.",
         f"Time exit: close at market after {P['max_hold_bars'] * TFM} min if neither level is hit.",
         f"Est. cost: {cost_r:.2f}R. Not an official signal - trade at your own risk.",
+        f"⏱ Tap TOOK ENTRY within {SIGNAL_VALID_MIN} minutes to have Agent 45 track this trade for you.",
     ])
 
 
+def signal_buttons(sid):
+    return {"inline_keyboard": [[{"text": "✅ TOOK ENTRY", "callback_data": f"A45T_{sid}"}, {"text": "❌ SKIP", "callback_data": f"A45S_{sid}"}],
+                                [{"text": "📊 Journal", "url": "https://agent-35-trading-bot.onrender.com/a45/journal"}]]}
+
+
+def close_button(sid):
+    return {"inline_keyboard": [[{"text": "🔒 I've closed this trade", "callback_data": f"A45C_{sid}"}]]}
+
+
+def stage_buttons(sid):
+    return {"inline_keyboard": [[{"text": "✅ I moved my stop", "callback_data": f"A45M_{sid}"}, {"text": "↩️ I kept my original stop", "callback_data": f"A45K_{sid}"}]]}
+
+
+def stage_text(sym, side, fill, new_sl, trig, lock, tp):
+    word = "BUY" if side == 1 else "SELL"
+    if lock <= 0:
+        return (f"🔒 Agent 45 · {sym} {word}: price reached +{trig:.1f}R.\nMove your stop loss to BREAKEVEN ({fp(new_sl)}) so this scalp can no longer lose. Target still {fp(tp)}.\n\nTell me what you did, so your journal matches your real trade:")
+    return (f"🔒 Agent 45 · {sym} {word}: price reached +{trig:.1f}R, close to the target ({fp(tp)}).\nLock in profit: move your stop loss to {fp(new_sl)} (secures +{lock:g}R).\n\nTell me what you did, so your journal matches your real trade:")
+
+
 def result_message(sym, side, fill, px, reason, r, pnl):
-    icon = {"TP": "✅", "SL": "❌", "TIME": "⏱"}.get(reason, "•")
-    word = {"TP": "target hit", "SL": "stop hit", "TIME": "time exit"}.get(reason, reason)
+    icon = {"TP": "✅", "SL": "❌", "TIME": "⏱", "BE": "🟰", "LOCK": "✅", "CLOSED": "🔒"}.get(reason, "•")
+    word = {"TP": "target hit", "SL": "stop hit", "TIME": "time exit", "BE": "stopped at breakeven", "LOCK": "stopped at locked profit", "CLOSED": "closed by you"}.get(reason, reason)
     return (f"{icon} Agent 45 · {sym} {'BUY' if side == 1 else 'SELL'} closed: {word}  {r:+.2f}R  (${pnl:+,.2f})\n{fp(fill)} -> {fp(px)}")
 
 
@@ -368,6 +400,7 @@ class Ctx:
         self.STATE = os.path.join(base_dir, "a45_state.json")
         self.JOURNAL = os.path.join(base_dir, "a45_journal.json")
         self.TG = tg_file
+        self.ACTIONS = os.path.join(base_dir, "a45_actions.json")      # button taps queued by the Telegram webhook, applied by the next scan (so the webhook never races the scan)
 
 
 def get_settings(ctx, email):
@@ -380,6 +413,8 @@ def get_settings(ctx, email):
     except (TypeError, ValueError): out["risk_pct"] = 1.0
     try: out["max_per_day"] = max(1, min(int(out["max_per_day"]), 50))
     except (TypeError, ValueError): out["max_per_day"] = 20
+    out["sessions"] = [x for x in (out.get("sessions") or []) if x in ALL_SESSIONS] or list(ALL_SESSIONS)
+    out["smooth"] = bool(out.get("smooth"))
     out["symbols"] = ([x for x in (out.get("symbols") or []) if x in SYM][:A45_MAX_SYMBOLS_PER_USER]) or [x for x in DEFAULT_SETTINGS["symbols"] if x in SYM][:A45_MAX_SYMBOLS_PER_USER]
     return out
 
@@ -415,6 +450,143 @@ def user_journal(ctx, email):
 def _stats(rows):
     n = len(rows); w = sum(1 for r in rows if r["r"] > 0)
     return {"n": n, "win": (100.0 * w / n if n else 0.0), "net_r": sum(r["r"] for r in rows), "pnl": sum(r["pnl"] for r in rows)}
+
+
+# ═════════════════════════════ PER-USER TRADE TRACKING (TOOK / break-even / close / still-going) ═════════════════════════════
+STILL_GOING_BARS = 30      # one "your scalp is still running" note after this many minutes
+
+
+def _finish_taker(ctx, st, sid, t, email, tk, px, reason, ts, cost_pct):
+    """Close ONE user's tracked scalp: journal row + Telegram result. BE / LOCK closes are remembered so a late 'I kept my original stop' tap can correct them."""
+    side, fill, sl = t["side"], t["fill"], t["sl"]
+    r = calc_r(side, fill, px, sl, cost_pct)
+    pnl = r * tk["balance"] * tk["risk_pct"] / 100.0
+    ctx.send(tk["chat_id"], result_message(t["symbol"], side, fill, px, reason, r, pnl))
+    _journal_add(ctx, [{"email": email, "sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(),
+                        "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "pnl": round(pnl, 2), "closed": datetime.fromtimestamp(ts, UTC).isoformat()}])
+    if reason in ("BE", "LOCK"):
+        dn = st.setdefault("done", {})
+        dn[f"{sid}|{email}"] = {"sid": sid, "email": email, "symbol": t["symbol"], "side": side, "fill": fill, "sl": sl, "tp": t["tp"], "bar_time": t["bar_time"], "cost_pct": cost_pct,
+                                "taken_ts": tk["taken_ts"], "chat_id": tk["chat_id"], "balance": tk["balance"], "risk_pct": tk["risk_pct"], "at": ts}
+        for k_ in sorted(dn, key=lambda k: dn[k].get("at", 0))[:-100]: dn.pop(k_, None)
+    t["takers"].pop(email, None)
+
+
+def _manage_takers(ctx, st, sid, t, b, k, bts, cost_pct, info):
+    """One closed candle `b` for every user who TOOK this scalp: their stop (original or moved), the target, the time exit and the break-even stages."""
+    side, fill, sl, tp = t["side"], t["fill"], t["sl"], t["tp"]
+    risk = abs(fill - sl)
+    if risk <= 0: return
+    rules = tm.stage_rules(abs(tp - fill) / risk) if tm else []
+    for em, tk in list(t["takers"].items()):
+        if bts <= tk["taken_ts"]: continue                         # the candle had already closed when they tapped TOOK
+        live = tk.get("sl_live"); kept = tk.get("kept")
+        stop = sl if (live is None or kept) else live
+        hit_sl = b[3] <= stop if side == 1 else b[2] >= stop
+        hit_tp = b[2] >= tp if side == 1 else b[3] <= tp
+        if hit_sl:
+            reason = "SL" if stop == sl else ("BE" if abs(stop - fill) < 1e-9 else "LOCK")
+            _finish_taker(ctx, st, sid, t, em, tk, stop, reason, bts, cost_pct); continue
+        if hit_tp:
+            _finish_taker(ctx, st, sid, t, em, tk, tp, "TP", bts, cost_pct); continue
+        if k + 1 >= P["max_hold_bars"]:
+            _finish_taker(ctx, st, sid, t, em, tk, b[4], "TIME", bts, cost_pct); continue
+        if tk.get("smooth") and not kept and rules:                # stages only protect from the NEXT candle (same rule as Agent 35)
+            fav = b[2] if side == 1 else b[3]; prog = (fav - fill) * side / risk
+            while tk.get("stage", 0) < len(rules) and prog >= rules[tk.get("stage", 0)][0]:
+                trig, lock = rules[tk.get("stage", 0)]
+                tk["sl_live"] = fill + side * lock * risk; tk["stage"] = tk.get("stage", 0) + 1
+                ctx.send(tk["chat_id"], stage_text(t["symbol"], side, fill, tk["sl_live"], trig, lock, tp), stage_buttons(sid))
+        if k + 1 >= STILL_GOING_BARS and not tk.get("ping"):
+            tk["ping"] = True
+            cur = (b[4] - fill) * side / risk
+            ctx.send(tk["chat_id"], f"🔄 Agent 45 · {t['symbol']} {'BUY' if side == 1 else 'SELL'} is still running - {cur:+.1f}R right now.\nIt closes by itself at the target, the stop, or at market after {P['max_hold_bars'] * TFM} minutes. Tap below if you have already closed it.", close_button(sid))
+
+
+def _apply_action(ctx, st, a_, now, fetch):
+    op, sid, email = a_.get("op"), a_.get("sid"), a_.get("email")
+    t = (st.get("open") or {}).get(sid)
+    if op == "took":
+        if not t: return
+        rc = next((r for r in t["recipients"] if r["email"] == email), None)
+        if rc and email not in t.setdefault("takers", {}):
+            t["takers"][email] = {"chat_id": rc["chat_id"], "balance": rc["balance"], "risk_pct": rc["risk_pct"], "smooth": rc.get("smooth", False),
+                                  "taken_ts": a_.get("ts", now), "sl_live": None, "stage": 0, "kept": False, "ping": False}
+        return
+    tk = ((t or {}).get("takers") or {}).get(email)
+    if op == "close":
+        if not tk: return
+        px = (st.get("last_px") or {}).get(t["symbol"]) or t.get("fill") or t["entry"]
+        _finish_taker(ctx, st, sid, t, email, tk, px, "CLOSED", now, t.get("cost_pct", 0.0)); return
+    if op == "moved":
+        if tk: tk["kept"] = False
+        return
+    if op == "kept":
+        if tk: tk["kept"] = True; return
+        dn = (st.get("done") or {}).get(f"{sid}|{email}")
+        if dn: _reopen_kept(ctx, st, dn, now, fetch)
+
+
+def _reopen_kept(ctx, st, dn, now, fetch):
+    """Late 'I kept my original stop': the scalp was already closed at the moved stop. Replay it on the ORIGINAL stop and target and fix the journal."""
+    sym = dn["symbol"]; sc = SYM.get(sym)
+    if not sc: return
+    cs = fetch(sc)
+    after = [c for c in cs if c[0] > dn["bar_time"]]
+    res = None
+    for k, b in enumerate(after):
+        if b[0] + TFM * 60 <= dn["taken_ts"]: continue
+        res = check_exit(dn["side"], dn["sl"], dn["tp"], b[2], b[3], b[4], k + 1, P["max_hold_bars"])
+        if res: ts = b[0] + TFM * 60; break
+    j = ctx.load_json(ctx.JOURNAL, list) or []
+    row = next((x for x in reversed(j) if x.get("sid") == dn["sid"] and x.get("email") == dn["email"]), None)
+    if row is None: return
+    if res:
+        px, reason = res; r = calc_r(dn["side"], dn["fill"], px, dn["sl"], dn["cost_pct"]); pnl = r * dn["balance"] * dn["risk_pct"] / 100.0
+        row.update({"exit": px, "reason": reason, "r": round(r, 3), "pnl": round(pnl, 2), "closed": datetime.fromtimestamp(ts, UTC).isoformat()})
+        ctx.save_json(ctx.JOURNAL, j)
+        ctx.send(dn["chat_id"], f"↩️ Corrected - with your original stop this scalp was a {reason} ({r:+.2f}R, ${pnl:+,.2f}). Your journal now shows that.")
+        st["done"].pop(f"{dn['sid']}|{dn['email']}", None)
+    else:
+        t = (st.get("open") or {}).get(dn["sid"])
+        if t is not None:
+            j.remove(row); ctx.save_json(ctx.JOURNAL, j)
+            t.setdefault("takers", {})[dn["email"]] = {"chat_id": dn["chat_id"], "balance": dn["balance"], "risk_pct": dn["risk_pct"], "smooth": False,
+                                                       "taken_ts": dn["taken_ts"], "sl_live": None, "stage": 0, "kept": True, "ping": True}
+            st["done"].pop(f"{dn['sid']}|{dn['email']}", None)
+            ctx.send(dn["chat_id"], f"↩️ Corrected - price has not hit your original stop or target yet, so {sym} is open again on the original levels.")
+
+
+def handle_callback(ctx, data, chat_id, email):
+    """Telegram button taps for Agent 45 (callback_data A45T_/A45S_/A45C_/A45M_/A45K_ + signal id). Returns (text, reply_markup or None).
+    The tap is validated here (read-only) and queued; the next scan applies it, so this never races the scan that is saving state."""
+    kind = data[3]; sid = data[5:]
+    if not email: return "I can't match this chat to a login - link Telegram in your settings.", None
+    if sid.startswith("TEST"):
+        return {"T": "✅ Test: TOOK pressed - on a real signal Agent 45 would now track this scalp for you.", "S": "SKIP (test signal - nothing tracked).", "C": "🔒 Test: close pressed - nothing tracked.",
+                "M": "✅ Test: stop moved - nothing tracked.", "K": "↩️ Test: kept original stop - nothing tracked."}.get(kind, "OK"), None
+    st = ctx.load_json(ctx.STATE, dict) or {}
+    t = (st.get("open") or {}).get(sid); now = time.time()
+    tk = ((t or {}).get("takers") or {}).get(email)
+    queued = lambda op: any(a.get("sid") == sid and a.get("email") == email and a.get("op") == op for a in (ctx.load_json(ctx.ACTIONS, list) or []))
+    def q(op):
+        acts = ctx.load_json(ctx.ACTIONS, list) or []; acts.append({"op": op, "sid": sid, "email": email, "ts": now}); ctx.save_json(ctx.ACTIONS, acts[-200:])
+    if kind == "S": return f"SKIP {sid.split('-')[0]}", None
+    if kind == "T":
+        if not t: return "This scalp has already closed or expired.", None
+        if not any(r["email"] == email and str(r["chat_id"]) == str(chat_id) for r in t["recipients"]): return "This signal isn't yours to action.", None
+        if tk or queued("took"): return "You are already tracking this scalp.", None
+        if now - t.get("created", 0) > SIGNAL_VALID_MIN * 60 + 30: return f"⌛ Too late - this signal is more than {SIGNAL_VALID_MIN} minutes old and the market has moved.", None
+        q("took")
+        return (f"✅ TOOK {t['symbol']} {'BUY' if t['side'] == 1 else 'SELL'} - Agent 45 is tracking it.\nStop {fp(t['sl'])}  Target {fp(t['tp'])}  Time exit {P['max_hold_bars'] * TFM} min.\nYou'll get a message at the result (and at +1R if Smooth is on in Agent 45 settings)."), close_button(sid)
+    if kind == "C":
+        if not (tk or queued("took")): return "That scalp is no longer open.", None
+        q("close"); return "🔒 Closing it at the latest price - your result will arrive within a minute.", None
+    if kind in "MK":
+        if not (tk or (st.get("done") or {}).get(f"{sid}|{email}")): return "That scalp is no longer open.", None
+        q("moved" if kind == "M" else "kept")
+        return ("✅ Got it - tracked with your moved stop." if kind == "M" else "↩️ Got it - your journal will follow your ORIGINAL stop and target for this scalp."), None
+    return "OK", None
 
 
 # ═════════════════════════════ THE SCAN (called every minute by cron-job.org) ═════════════════════════════
@@ -462,7 +634,17 @@ def scan(ctx, fetch=None, now=None, force=False):
         _daily_summary(ctx, users, st["day"])
     st["day"] = day
 
-    # 1) resolve open signals
+    # 0) button taps queued by the Telegram webhook (TOOK / close / moved / kept)
+    acts = ctx.load_json(ctx.ACTIONS, list) or []
+    if acts: ctx.save_json(ctx.ACTIONS, [])
+    st.setdefault("last_px", {})
+    for n_, cs_ in data.items():
+        if cs_: st["last_px"][n_] = cs_[-1][4]
+    for a_ in acts:
+        try: _apply_action(ctx, st, a_, now, fetch)
+        except Exception as e: info["errors"]["action"] = str(e)[:100]
+
+    # 1) resolve open signals (the signal itself, for the guard + the all-signals log) and every user's own tracked trade on it
     for sid, t in list(openp.items()):
         cs = data.get(t["symbol"])
         if not cs: continue
@@ -470,6 +652,7 @@ def scan(ctx, fetch=None, now=None, force=False):
         after = [c for c in cs if c[0] > t["bar_time"]]
         if not after: continue
         side, sl, tp, fill = t["side"], t["sl"], t["tp"], t.get("fill")
+        takers = t.setdefault("takers", {})
         if fill is None:                                   # simulated fill = open of the next candle
             fill = after[0][1]
             if not valid_fill(side, fill, sl, tp):
@@ -479,20 +662,19 @@ def scan(ctx, fetch=None, now=None, force=False):
             t["fill"] = fill
         done = False
         for k in range(t.get("bars_held", 0), len(after)):
-            b = after[k]
+            b = after[k]; bts = b[0] + TFM * 60
             res = check_exit(side, sl, tp, b[2], b[3], b[4], k + 1, P["max_hold_bars"])
+            _manage_takers(ctx, st, sid, t, b, k, bts, cost_pct, info)
             if res:
                 px, reason = res
                 r = calc_r(side, fill, px, sl, cost_pct)
-                ts = after[k][0] + TFM * 60
+                ts = bts
                 guard.record(ts, r)
-                jr = []
-                for rc in t["recipients"]:
-                    pnl = r * rc["balance"] * rc["risk_pct"] / 100.0
-                    ctx.send(rc["chat_id"], result_message(t["symbol"], side, fill, px, reason, r, pnl))
-                    jr.append({"email": rc["email"], "sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(),
-                               "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "pnl": round(pnl, 2), "closed": datetime.fromtimestamp(ts, UTC).isoformat()})
-                _journal_add(ctx, jr)
+                for em_, tk_ in list(t["takers"].items()):          # anyone still holding (should be nobody) leaves with the signal
+                    _finish_taker(ctx, st, sid, t, em_, tk_, px, reason, ts, cost_pct)
+                sl_log = st.setdefault("signal_log", [])
+                sl_log.append({"sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(), "fill": fill, "exit": px, "reason": reason, "r": round(r, 3)})
+                del sl_log[:-500]
                 st.setdefault("last_exit", {})[t["symbol"]] = ts
                 openp.pop(sid); info["closed"] += 1; done = True
                 break
@@ -518,16 +700,17 @@ def scan(ctx, fetch=None, now=None, force=False):
         if not guard.allow(now): info["guard"] = "paused (daily loss limit or loss streak)"; continue
         rcs = []
         for email, cid, us in users:
-            if n not in us["symbols"] or counts.get(email, 0) >= us["max_per_day"]: continue
+            if n not in us["symbols"] or counts.get(email, 0) >= us["max_per_day"] or not session_ok(us, now): continue
+            sid = f"{n}-{bar}"
             msg = signal_message(sc, row["side"], row["entry"], row["sl"], row["tp"], row["risk"], us["balance"], us["risk_pct"], cost_pct)
-            if ctx.send(cid, msg):
+            if ctx.send(cid, msg, signal_buttons(sid)):
                 counts[email] = counts.get(email, 0) + 1
-                rcs.append({"email": email, "chat_id": cid, "balance": us["balance"], "risk_pct": us["risk_pct"]})
+                rcs.append({"email": email, "chat_id": cid, "balance": us["balance"], "risk_pct": us["risk_pct"], "smooth": us["smooth"]})
         st["last_bar"][n] = bar
         if rcs:
             sid = f"{n}-{bar}"
             openp[sid] = {"symbol": n, "side": row["side"], "bar_time": bar, "entry": row["entry"], "sl": row["sl"], "tp": row["tp"], "risk": row["risk"],
-                          "fill": None, "bars_held": 0, "cost_pct": cost_pct, "recipients": rcs, "created": now}
+                          "fill": None, "bars_held": 0, "cost_pct": cost_pct, "recipients": rcs, "takers": {}, "created": now}
             info["signals"] += 1
     st["guard"] = guard.to_dict()
     st["scan_lock"] = 0
@@ -590,7 +773,8 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         tg = (ctx.load_json(ctx.TG, dict) or {}).get(email, {}).get("chat_id")
         jr = user_journal(ctx, email); s_all = _stats(jr); per = _periods(jr)
         wins = sum(1 for r in jr if r["r"] > 0); losses = sum(1 for r in jr if r["r"] <= 0)
-        opn = [o for o in (st.get("open") or {}).values() if any(r["email"] == email for r in o["recipients"])]
+        opn = [o for o in (st.get("open") or {}).values() if email in (o.get("takers") or {})]
+        waiting = [o for o in (st.get("open") or {}).values() if any(r["email"] == email for r in o["recipients"]) and email not in (o.get("takers") or {}) and time.time() - o.get("created", 0) <= SIGNAL_VALID_MIN * 60 + 30]
         opn_html = "".join(f"<tr><td style='font-weight:700'>{esc(o['symbol'])}</td><td>{'BUY' if o['side']==1 else 'SELL'}</td><td>{fp(o['entry'])}</td><td>{fp(o['sl'])}</td><td>{fp(o['tp'])}</td></tr>" for o in opn) or "<tr><td colspan=5 style='color:#7c6fa3;text-align:center;padding:14px'>No open scalps.</td></tr>"
         rows = "".join(f"<tr><td style='color:#b4a7d6'>{esc(str(r.get('closed',''))[5:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td><span class='pill {'pill-win' if r['r']>0 else 'pill-loss'}'>{esc(r['reason'])}</span></td><td>{r['r']:+.2f}R</td><td style='font-weight:700;color:{_col(r['pnl'])}'>{_money(r['pnl'])}</td></tr>" for r in reversed(jr[-8:])) or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:20px'>No scalps yet.</td></tr>"
         last = st.get("last_scan"); g = st.get("guard") or {}
@@ -604,9 +788,9 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         content = f"""<div style='max-width:1600px;margin:0 auto;padding:14px 14px 0'>{warn}</div>
 <div class='main'>
 <div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{_col(s_all['pnl'])}'>{_money(s_all['pnl'])}</div><div style='background:#0e0820;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'>{pc('TODAY', per['today'])}{pc('WEEK', per['week'])}{pc('MONTH', per['month'])}{pc('YEAR', per['year'])}</div><div class='card-sub'>⚡ SCALP MODE - in and out within an hour<br>Net result: {s_all['net_r']:+.2f}R</div></div>
-<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}<br>Status: {status}<br>Last scan: {esc(str(last or 'never')[:19].replace('T',' '))} UTC</div>{pw}</div>
-<div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>${us['balance']:,.0f}</div><div class='card-sub'>Risk: {us['risk_pct']:g}% per scalp • Max {us['max_per_day']} signals/day<br>Pairs: {esc(', '.join(us['symbols']))}<br>Separate from your Agent 35 account<br><a href='/a45/settings' style='color:#c084fc;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
-<div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/a45/signals' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/a45/export' class='btn-secondary'>📥 Export Journal CSV</a><a href='/a45/clear' class='btn-secondary' style='color:#ef4444'>Clear Open Scalps ({len(opn)})</a>{admin_link}</div></div>
+<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}{(' • ' + str(len(waiting)) + ' awaiting your TOOK/SKIP') if waiting else ''}<br>Status: {status}<br>Last scan: {esc(str(last or 'never')[:19].replace('T',' '))} UTC</div>{pw}</div>
+<div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>${us['balance']:,.0f}</div><div class='card-sub'>Risk: {us['risk_pct']:g}% per scalp • Max {us['max_per_day']} signals/day<br>Pairs: {esc(', '.join(us['symbols']))}<br>Sessions: {esc(', '.join(us['sessions']))} • Smooth: {'on' if us['smooth'] else 'off'}<br>Separate from your Agent 35 account<br><a href='/a45/settings' style='color:#c084fc;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
+<div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/a45/signals' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/a45/test' class='btn-secondary' style='border-color:#a855f7;color:#d8b4fe'>🧪 Test Agent 45 Signal</a><a href='/a45/export' class='btn-secondary'>📥 Export Journal CSV</a><a href='/a45/clear' class='btn-secondary' style='color:#ef4444'>Clear Open Scalps ({len(opn)})</a>{admin_link}</div></div>
 </div>
 <div style='max-width:1600px;margin:0 auto;padding:0 14px 14px'>
 <div class='table-card'><h3 style='margin:0 0 10px;font-size:14px;font-weight:800'>Open scalps</h3><table><tr><th>Pair</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th></tr>{opn_html}</table></div>
@@ -642,11 +826,25 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         for r in user_journal(ctx, _me()): w.writerow([str(r.get("closed", ""))[:16].replace("T", " "), r["symbol"], "BUY" if r["side"] == 1 else "SELL", r["fill"], r["exit"], r["reason"], r["r"], r["pnl"]])
         return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment;filename=agent45_journal.csv"})
 
+    @app.route("/a45/test")
+    def a45_test():
+        if not _me(): return redirect("/login")
+        email = _me(); chat = str((ctx.load_json(ctx.TG, dict) or {}).get(email, {}).get("chat_id", "") or "")
+        if not chat: return redirect("/a45/settings?test=nolink")
+        st = ctx.load_json(ctx.STATE, dict) or {}; us = get_settings(ctx, email)
+        px = float((st.get("last_px") or {}).get("XAUUSD") or 3700.0); risk = round(px * 0.0008, 2)
+        sc = SYM.get("XAUUSD") or {"name": "XAUUSD", "contract_size": 100.0}
+        sid = f"TEST-{int(time.time())}"
+        msg = "🧪 TEST SIGNAL - not a real trade\n" + signal_message(sc, 1, px, round(px - risk, 2), round(px + 3 * risk, 2), risk, us["balance"], us["risk_pct"], cost_pct_for("XAUUSD", px))
+        ok = ctx.send(chat, msg, signal_buttons(sid))
+        return redirect("/a45/settings?test=" + ("ok" if ok else "fail"))
+
     @app.route("/a45/clear")
     def a45_clear():
         if not _me(): return redirect("/login")
         email = _me(); st = ctx.load_json(ctx.STATE, dict) or {}; n = 0
         for sid, o in list((st.get("open") or {}).items()):
+            (o.get("takers") or {}).pop(email, None)
             keep = [r for r in o["recipients"] if r["email"] != email]
             if len(keep) != len(o["recipients"]): n += 1
             if keep: o["recipients"] = keep
@@ -700,7 +898,8 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         email = _me(); msg = ""
         if request.method == "POST" and not LOCKED:
             ns = {"enabled": request.form.get("enabled") == "yes", "balance": request.form.get("balance", 1000), "risk_pct": request.form.get("risk_pct", 1),
-                  "max_per_day": request.form.get("max_per_day", 20), "symbols": [x for x in request.form.getlist("symbols") if x in SYM]}
+                  "max_per_day": request.form.get("max_per_day", 20), "symbols": [x for x in request.form.getlist("symbols") if x in SYM],
+                  "sessions": [x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS), "smooth": request.form.get("smooth") == "yes"}
             tmp = {**DEFAULT_SETTINGS, **ns}
             try: tmp["balance"] = max(10.0, float(tmp["balance"]))
             except (TypeError, ValueError): tmp["balance"] = 1000.0
@@ -710,6 +909,10 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
             except (TypeError, ValueError): tmp["max_per_day"] = 20
             tmp["symbols"] = tmp["symbols"][:A45_MAX_SYMBOLS_PER_USER] or list(DEFAULT_SETTINGS["symbols"])
             save_settings(ctx, email, tmp); msg = alert("Saved ✅ (these settings only affect Agent 45 - your Agent 35 settings are untouched).", "success")
+        tq = request.args.get("test")
+        if tq == "ok": msg = alert("🧪 Test signal sent to your Telegram - press TOOK ENTRY on it to see how the buttons work (nothing is tracked).", "success")
+        elif tq == "fail": msg = alert("The test could not be sent - check your Telegram link.", "error")
+        elif tq == "nolink": msg = alert("Link your Telegram first (Agent 35 settings), then press Test again.", "error")
         us = get_settings(ctx, email)
         if LOCKED: msg = alert("🔒 Agent 45 is still being tested and tuned, so it cannot be switched on yet. Your Agent 35 signals are not affected.", "error")
         boxes = "".join(f"<label style='display:flex;gap:8px;align-items:center;margin:6px 0'><input type='checkbox' name='symbols' value='{s['name']}' {'checked' if s['name'] in us['symbols'] else ''}> {esc(s['label'])}</label>" for s in SYMBOLS)
@@ -721,6 +924,9 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
 <div class='card' style='margin-top:12px'><div class='card-title'>Risk per scalp (%)</div><input name='risk_pct' type='number' step='0.1' min='0.1' max='5' value='{us['risk_pct']:g}' style='{inp}'></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Max scalp signals per day</div><input name='max_per_day' type='number' min='1' max='50' value='{us['max_per_day']}' style='{inp}'></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Pairs (same list as Agent 35 - pick up to {A45_MAX_SYMBOLS_PER_USER})</div><div style='display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:2px 10px'>{boxes}</div><div style='font-size:11px;color:#b4a7d6;margin-top:8px'>Gold is the default: in testing it was the only pair where trading costs are small enough for scalping to pay. Other pairs will rarely signal because their spreads are too big for a scalp. Every pair uses one data credit per minute.</div></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Sessions - when to receive scalps</div><div style='display:flex;flex-direction:column;gap:8px;margin-top:10px'>{"".join(f"<label style='display:flex;align-items:center;gap:8px;background:#0e0820;border:1px solid #2d1f52;padding:10px 12px;border-radius:10px;font-size:12px'><input type='checkbox' name='sessions' value='{nm}' {'checked' if nm in us['sessions'] else ''}> <b>{nm}</b> <span style='color:#7c6fa3'>{(SESSION_HOURS_UTC[nm][0]+2)%24:02d}:00-{(SESSION_HOURS_UTC[nm][1]+2)%24:02d}:00 SAST</span></label>" for nm in ALL_SESSIONS)}</div><div style='font-size:11px;color:#b4a7d6;margin-top:8px;line-height:1.4'>You only get new scalps while one of your chosen sessions is open (scalps you already took keep being tracked). Same sessions as Agent 35. Pick all three for scalps around the clock.</div></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Smooth mode - move to breakeven</div><select name='smooth' style='{inp}'><option value='no' {'selected' if not us['smooth'] else ''}>⚪ Off - I leave the stop where it is (recommended)</option><option value='yes' {'selected' if us['smooth'] else ''}>🔒 On - tell me when to move my stop</option></select><div style='font-size:11px;color:#b4a7d6;margin-top:8px;line-height:1.4'>When ON, Agent 45 tells you to move your stop to breakeven at +1R and to lock profit near the target. Honest note: in testing on gold, scalps made more profit with this OFF (+11R vs +4R over 3 months), because scalps often pull back to the entry before running. Turn it on if you prefer fewer full losses.</div></div>
 <button type='submit' style='width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:white;font-weight:800;margin-top:12px'>Save Agent 45 settings</button></fieldset></form>
+<a href='/a45/test' style='display:block;text-align:center;padding:13px;border-radius:12px;border:1px solid #a855f7;color:#d8b4fe;text-decoration:none;font-weight:700;margin-top:12px'>🧪 Send me a test signal</a>
 <p style='font-size:11px;color:#7c6fa3;margin-top:12px'>Telegram is shared with Agent 35 - <a href='/link-telegram' style='color:#d8b4fe'>manage link</a>.</p></div>"""
         return layout(content, "A45 Settings")
