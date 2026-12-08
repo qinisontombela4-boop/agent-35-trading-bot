@@ -2218,6 +2218,10 @@ def telegram_webhook():
                 elif not kept: text = "✅ Noted - the journal already shows it closed at your moved stop."
                 else:
                     text = _reopen_kept(sid, sd)
+        elif cb_data.startswith("A45") and a45 is not None:
+            try: text, extra_markup = a45.handle_callback(_a45_ctx, cb_data, chat_id, owner_email)
+            except Exception as e:
+                print(f"[A45 CALLBACK] {e}", file=sys.stderr); text = "Something went wrong - please try again."
         elif cb_data.startswith("CLOSE_"):
             sid = cb_data.split("_", 1)[1]
             tr = load_json(TRACK_FILE, dict).get(sid)
@@ -3424,8 +3428,10 @@ def master_redirect():
 # ================= AGENT 45 (scalping mode - same site, separate account settings; shares only the Telegram link) =================
 try:
     import agent45 as a45
-    def _a45_send(chat_id, text):
-        return bool(telegram_post("sendMessage", {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).get("ok"))
+    def _a45_send(chat_id, text, markup=None):
+        pl = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+        if markup: pl["reply_markup"] = markup
+        return bool(telegram_post("sendMessage", pl).get("ok"))
     a45.configure(ALL_SYMBOLS, eng.get_values, eng.est_spread, eng.td_budget_status)      # same pairs and same Twelve Data feed as Agent 35
     _a45_ctx = a45.Ctx(load_json, save_json, _a45_send, BASE_DIR, TG_FILE)
     a45.register(app, _a45_ctx, pro_layout, alert, lambda: request.args.get("secret") == os.getenv("CRON_SECRET"), lambda: bool(session.get("user")))
