@@ -763,7 +763,7 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
 
     @app.route("/cron/a45-scan")
     def cron_a45_scan():
-        if not cron_secret_ok(): return jsonify({"error": "bad secret"})
+        if not cron_secret_ok(): return jsonify({"error": "bad secret - add ?secret=YOUR_CRON_SECRET to the cron-job.org URL"}), 403      # a real error code, so cron-job.org shows the job as FAILED
         try: return jsonify({"ok": True, **scan(ctx)})
         except Exception as e:
             print(f"[A45 SCAN] {e}", flush=True)
