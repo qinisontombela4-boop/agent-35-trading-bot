@@ -365,6 +365,30 @@ def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.
     ])
 
 
+def _last_sig(st):
+    ls = st.get("last_signal")
+    if not ls: return "none yet (gold gives about 1 scalp a day on average)"
+    return f"{'BUY' if ls['side'] == 1 else 'SELL'} {ls['symbol']} at {str(ls['at'])[5:16].replace('T', ' ')} UTC, sent to {ls.get('sent_to', 0)}"
+
+
+def gauge_html(side, entry, sl, tp, px, up="#10b981", down="#ef4444", track="#2d1f52"):
+    """Percentage gauge for an open trade. Centre = entry. Right = target (+100%), left = stop (-100%). The bar fills from the centre to where price is now."""
+    try:
+        entry, sl, tp = float(entry), float(sl), float(tp); d = 1 if side in (1, "BUY", "BULLISH") else -1
+        if px is None: return "<span style='color:#64748b;font-size:11px'>waiting for the first price check…</span>"
+        px = float(px); prog = (px - entry) * d
+        pct = prog / abs(tp - entry) * 100 if prog >= 0 else prog / abs(entry - sl) * 100
+        pct = max(-100.0, min(100.0, pct)); w = abs(pct) / 2; left = 50 if pct >= 0 else 50 - w; col = up if pct >= 0 else down
+        word = "to target" if pct >= 0 else "to stop"
+        return (f"<div style='min-width:150px'><div style='display:flex;justify-content:space-between;align-items:baseline'><b style='font-size:15px;color:{col}'>{pct:+.0f}%</b>"
+                f"<span style='font-size:10px;color:#94a3b8'>{word}</span></div>"
+                f"<div style='position:relative;height:9px;background:{track};border-radius:6px;margin:3px 0;overflow:hidden'><div style='position:absolute;top:0;bottom:0;left:{left:.1f}%;width:{w:.1f}%;background:{col}'></div>"
+                f"<div style='position:absolute;top:0;bottom:0;left:50%;width:2px;background:#e2e8f0;opacity:.7'></div></div>"
+                f"<div style='display:flex;justify-content:space-between;font-size:9px;color:#64748b'><span>SL</span><span>Entry</span><span>TP</span></div></div>")
+    except Exception:
+        return ""
+
+
 def signal_buttons(sid):
     return {"inline_keyboard": [[{"text": "✅ TOOK ENTRY", "callback_data": f"A45T_{sid}"}, {"text": "❌ SKIP", "callback_data": f"A45S_{sid}"}],
                                 [{"text": "📊 Journal", "url": "https://agent-35-trading-bot.onrender.com/a45/journal"}]]}
@@ -712,6 +736,7 @@ def scan(ctx, fetch=None, now=None, force=False):
             openp[sid] = {"symbol": n, "side": row["side"], "bar_time": bar, "entry": row["entry"], "sl": row["sl"], "tp": row["tp"], "risk": row["risk"],
                           "fill": None, "bars_held": 0, "cost_pct": cost_pct, "recipients": rcs, "takers": {}, "created": now}
             info["signals"] += 1
+            st["last_signal"] = {"symbol": n, "side": row["side"], "at": datetime.fromtimestamp(now, UTC).isoformat(), "sent_to": len(rcs)}
     st["guard"] = guard.to_dict()
     st["scan_lock"] = 0
     st["last_scan"] = datetime.fromtimestamp(now, UTC).isoformat()
@@ -775,7 +800,8 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         wins = sum(1 for r in jr if r["r"] > 0); losses = sum(1 for r in jr if r["r"] <= 0)
         opn = [o for o in (st.get("open") or {}).values() if email in (o.get("takers") or {})]
         waiting = [o for o in (st.get("open") or {}).values() if any(r["email"] == email for r in o["recipients"]) and email not in (o.get("takers") or {}) and time.time() - o.get("created", 0) <= SIGNAL_VALID_MIN * 60 + 30]
-        opn_html = "".join(f"<tr><td style='font-weight:700'>{esc(o['symbol'])}</td><td>{'BUY' if o['side']==1 else 'SELL'}</td><td>{fp(o['entry'])}</td><td>{fp(o['sl'])}</td><td>{fp(o['tp'])}</td></tr>" for o in opn) or "<tr><td colspan=5 style='color:#7c6fa3;text-align:center;padding:14px'>No open scalps.</td></tr>"
+        lastpx = st.get("last_px") or {}
+        opn_html = "".join(f"<tr><td style='font-weight:700'>{esc(o['symbol'])}</td><td>{'BUY' if o['side']==1 else 'SELL'}</td><td>{fp(o.get('fill') or o['entry'])}</td><td>{fp(o['sl'])}</td><td>{fp(o['tp'])}</td><td>{gauge_html(o['side'], o.get('fill') or o['entry'], o['sl'], o['tp'], lastpx.get(o['symbol']), track='#2d1f52')}</td></tr>" for o in opn) or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:14px'>No open scalps.</td></tr>"
         rows = "".join(f"<tr><td style='color:#b4a7d6'>{esc(str(r.get('closed',''))[5:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td><span class='pill {'pill-win' if r['r']>0 else 'pill-loss'}'>{esc(r['reason'])}</span></td><td>{r['r']:+.2f}R</td><td style='font-weight:700;color:{_col(r['pnl'])}'>{_money(r['pnl'])}</td></tr>" for r in reversed(jr[-8:])) or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:20px'>No scalps yet.</td></tr>"
         last = st.get("last_scan"); g = st.get("guard") or {}
         paused = g.get("pause_until", 0) > time.time()
@@ -788,12 +814,12 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         content = f"""<div style='max-width:1600px;margin:0 auto;padding:14px 14px 0'>{warn}</div>
 <div class='main'>
 <div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{_col(s_all['pnl'])}'>{_money(s_all['pnl'])}</div><div style='background:#0e0820;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'>{pc('TODAY', per['today'])}{pc('WEEK', per['week'])}{pc('MONTH', per['month'])}{pc('YEAR', per['year'])}</div><div class='card-sub'>⚡ SCALP MODE - in and out within an hour<br>Net result: {s_all['net_r']:+.2f}R</div></div>
-<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}{(' • ' + str(len(waiting)) + ' awaiting your TOOK/SKIP') if waiting else ''}<br>Status: {status}<br>Last scan: {esc(str(last or 'never')[:19].replace('T',' '))} UTC</div>{pw}</div>
+<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}{(' • ' + str(len(waiting)) + ' awaiting your TOOK/SKIP') if waiting else ''}<br>Status: {status}<br>Last signal: {esc(_last_sig(st))}<br>Last scan: {esc(str(last or 'never')[:19].replace('T',' '))} UTC</div>{pw}</div>
 <div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>${us['balance']:,.0f}</div><div class='card-sub'>Risk: {us['risk_pct']:g}% per scalp • Max {us['max_per_day']} signals/day<br>Pairs: {esc(', '.join(us['symbols']))}<br>Sessions: {esc(', '.join(us['sessions']))} • Smooth: {'on' if us['smooth'] else 'off'}<br>Separate from your Agent 35 account<br><a href='/a45/settings' style='color:#c084fc;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
 <div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/a45/signals' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/a45/test' class='btn-secondary' style='border-color:#a855f7;color:#d8b4fe'>🧪 Test Agent 45 Signal</a><a href='/a45/export' class='btn-secondary'>📥 Export Journal CSV</a><a href='/a45/clear' class='btn-secondary' style='color:#ef4444'>Clear Open Scalps ({len(opn)})</a>{admin_link}</div></div>
 </div>
 <div style='max-width:1600px;margin:0 auto;padding:0 14px 14px'>
-<div class='table-card'><h3 style='margin:0 0 10px;font-size:14px;font-weight:800'>Open scalps</h3><table><tr><th>Pair</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th></tr>{opn_html}</table></div>
+<div class='table-card'><h3 style='margin:0 0 10px;font-size:14px;font-weight:800'>Open scalps</h3><table><tr><th>Pair</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th><th>Progress</th></tr>{opn_html}</table></div>
 <div class='table-card' style='margin-top:12px'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px'><h3 style='margin:0;font-size:14px;font-weight:800'>Recent Activity - ⚡ SCALP MODE</h3><span style='font-size:11px;color:#b4a7d6;background:#0e0820;padding:5px 10px;border-radius:20px'>{wins}W / {losses}L • {s_all['win']:.0f}% WR</span></div><table><tr><th>Closed (UTC)</th><th>Pair</th><th>Side</th><th>Exit</th><th>R</th><th>P/L</th></tr>{rows}</table></div>
 <p style='color:#7c6fa3;font-size:11px;line-height:1.5;margin-top:12px'>{esc(_feed_note())} Agent 45 sends signals only - it never places orders. Scalps are in and out within minutes to an hour, so act fast and skip any scalp whose price has already moved. Trading costs (spread/fees) decide whether scalping pays, so Agent 45 skips setups where costs are too big. Not financial advice.</p></div>"""
         return layout(content, "A45 Dashboard")
