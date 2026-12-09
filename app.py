@@ -1882,6 +1882,24 @@ def close_tracked_trade(email, signal_id, close_price=None, auto=False):
            f"From your entry {ent:.{dp}f}: {r:+.2f}R = {curr}{pnl:+.2f}{(' - held ' + held) if held else ''}")
     return True, msg, {"symbol": sym, "label": label, "r": r, "pnl": pnl, "price": close_price}
 
+def gauge_html(side, entry, sl, tp, px, up="#10b981", down="#ef4444", track="#1e293b"):
+    """Percentage gauge for an open trade. Centre = entry. Right = target (+100%), left = stop (-100%). The bar fills from the centre to where price is now."""
+    try:
+        entry, sl, tp = float(entry), float(sl), float(tp); d = 1 if side in (1, "BUY", "BULLISH") else -1
+        if px is None: return "<span style='color:#64748b;font-size:11px'>waiting for the first price check…</span>"
+        px = float(px); prog = (px - entry) * d
+        pct = prog / abs(tp - entry) * 100 if prog >= 0 else prog / abs(entry - sl) * 100
+        pct = max(-100.0, min(100.0, pct)); w = abs(pct) / 2; left = 50 if pct >= 0 else 50 - w; col = up if pct >= 0 else down
+        word = "to target" if pct >= 0 else "to stop"
+        return (f"<div style='min-width:150px'><div style='display:flex;justify-content:space-between;align-items:baseline'><b style='font-size:15px;color:{col}'>{pct:+.0f}%</b>"
+                f"<span style='font-size:10px;color:#94a3b8'>{word}</span></div>"
+                f"<div style='position:relative;height:9px;background:{track};border-radius:6px;margin:3px 0;overflow:hidden'><div style='position:absolute;top:0;bottom:0;left:{left:.1f}%;width:{w:.1f}%;background:{col}'></div>"
+                f"<div style='position:absolute;top:0;bottom:0;left:50%;width:2px;background:#e2e8f0;opacity:.7'></div></div>"
+                f"<div style='display:flex;justify-content:space-between;font-size:9px;color:#64748b'><span>SL</span><span>Entry</span><span>TP</span></div></div>")
+    except Exception:
+        return ""
+
+
 def _open_trades_html(email, curr_sym):
     tracked = {sid: v for sid, v in load_json(TRACK_FILE, dict).items() if v.get("email") == email}
     if not tracked: return ""
@@ -1893,6 +1911,7 @@ def _open_trades_html(email, curr_sym):
         held = _fmt_held(_safe_dt(v.get("time", "")))
         rows += (f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-top:1px solid #1e293b'>"
                  f"<div style='font-size:12px'><b>{sym}</b> {'BUY' if bull else 'SELL'} @ {ent}<div style='color:#64748b;font-size:11px'>open {held}</div></div>"
+                 f"{gauge_html('BUY' if bull else 'SELL', v.get('entry'), v.get('sl'), v.get('tp'), v.get('last_px'))}"
                  f"<a href='/close-trade?id={sid}' class='btn-secondary' style='padding:6px 10px;font-size:11px;white-space:nowrap'>🔒 I've closed it</a></div>")
     return (f"<div class='card' style='grid-column:1/-1'><div class='card-title'>Open trades</div>"
             f"<div style='font-size:11px;color:#94a3b8;margin:4px 0'>Closed a trade yourself before TP/SL? Tell the bot and your journal will record the result from when you took it to when you closed it.</div>{rows}</div>")
@@ -2672,6 +2691,10 @@ def cron_track_check():
         candles = candles_for(sym)
         if not candles:
             continue
+        try:                                                  # latest price, shown on the dashboard progress gauge
+            lp = float(candles[-1]["close"])
+            if entry.get("last_px") != lp: entry["last_px"] = lp; entry["last_px_at"] = datetime.utcnow().isoformat(); dirty = True
+        except Exception: pass
         mres = None
         if entry.get("smooth") and tm is not None and not entry.get("kept_original"):
             # SMOOTH MODE (unless the user tapped "I kept my original stop" - then their real trade runs to the ORIGINAL stop/target): replay the candles with the stop-tightening stages (breakeven at +1R, profit lock near the target)
