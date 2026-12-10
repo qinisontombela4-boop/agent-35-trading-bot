@@ -89,6 +89,35 @@ def td_set_patience(seconds):
     _TD["patient_until"] = time.time() + max(0, seconds)
     if seconds > 0 and _TD.get("blocked_reason") == "minute": _TD["blocked_until"] = 0.0
 
+# ---- per-key tracking: skip a key that is full for this minute or dead for today, instead of rotating blindly ----
+_KEYST = {}
+def _KS(key):
+    return _KEYST.setdefault(key, {"mins": [], "hold": 0.0, "dead_day": None})
+
+def _pick_key(now):
+    global KEY_INDEX
+    if not KEYS: return None
+    try: per_key = int(os.getenv("TD_CALLS_PER_MIN", "8"))
+    except ValueError: per_key = 8
+    today = _utc_day(now)
+    for _ in range(len(KEYS)):
+        key = KEYS[KEY_INDEX % len(KEYS)]; KEY_INDEX += 1
+        st = _KS(key); st["mins"] = [t for t in st["mins"] if now - t < 60]
+        if st["dead_day"] == today or now < st["hold"] or len(st["mins"]) >= per_key: continue
+        return key
+    return None
+
+def _key_note_429(key, r):
+    low = str((r or {}).get("message", "")).lower(); st = _KS(key)
+    if "day" in low and "minute" not in low: st["dead_day"] = _utc_day()
+    else: st["hold"] = time.time() + 15
+
+def _KEY_ALL_BUSY():
+    today = _utc_day(); dead = [k for k in KEYS if _KS(k)["dead_day"] == today]
+    if KEYS and len(dead) == len(KEYS):
+        return {"code": 429, "message": "You have run out of API credits for the day (every key used up)."}
+    return {"code": 429, "message": "You have run out of API credits for the current minute on every key - will retry on the next run.", "local": True}
+
 def td_request(symbol, interval, outputsize=50):
     if not KEYS: return {"code":500,"message":"No keys"}
     now = time.time(); _td_roll_day(now); per_min, per_day = _td_limits()
@@ -108,13 +137,15 @@ def td_request(symbol, interval, outputsize=50):
     if _TD["calls"] >= per_day: return {"code":429,"message":"daily data budget used (credits reset 00:00 UTC)","local":True}
     td_symbol=SYMBOL_MAP.get(symbol,symbol); last_error=None
     for _ in range(len(KEYS)):
-        key=get_next_key()
+        key=_pick_key(time.time())
+        if key is None:
+            last_error = last_error or _KEY_ALL_BUSY(); break
         url=f"https://api.twelvedata.com/time_series?symbol={td_symbol}&interval={interval}&outputsize={outputsize}&timezone=UTC&apikey={key}"
         try:
-            _TD["calls"] += 1; _TD["mins"].append(time.time())
+            _TD["calls"] += 1; _TD["mins"].append(time.time()); _KS(key)["mins"].append(time.time())
             r=requests.get(url,timeout=12).json()
             if "code" in r and r["code"]==429:
-                last_error=r
+                last_error=r; _key_note_429(key, r)
                 if "minute" in str(r.get("message","")).lower() and time.time() < _TD.get("patient_until", 0): time.sleep(12)   # provider says this minute is full: let it clear
                 continue
             if "values" in r: return r
