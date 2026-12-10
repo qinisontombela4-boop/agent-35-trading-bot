@@ -365,6 +365,18 @@ def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.
     ])
 
 
+
+def open_trades(ctx):
+    """Every scalp a user has taken and that is still running: [{sid, email, chat_id, symbol, side, fill, px}]. Used by the pre-news warning."""
+    st = ctx.load_json(ctx.STATE, dict) or {}; out = []
+    for sid, t in (st.get("open") or {}).items():
+        for em, tk in (t.get("takers") or {}).items():
+            if tk.get("chat_id"):
+                out.append({"sid": sid, "email": em, "chat_id": tk["chat_id"], "symbol": t.get("symbol"), "side": t.get("side"),
+                            "fill": t.get("fill"), "px": (st.get("last_px") or {}).get(t.get("symbol"))})
+    return out
+
+
 def _last_sig(st):
     ls = st.get("last_signal")
     if not ls: return "none yet (gold gives about 1 scalp a day on average)"
@@ -806,22 +818,22 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         last = st.get("last_scan"); g = st.get("guard") or {}
         paused = g.get("pause_until", 0) > time.time()
         status = "🔒 Still testing" if LOCKED else ("🟢 ON" if us["enabled"] else "⚪ OFF")
-        warn = "" if tg else alert("Your Telegram is not linked yet - <a href='/link-telegram' style='color:#d8b4fe'>link it</a> so Agent 45 can send you scalps (it uses the same Telegram as Agent 35).", "error")
+        warn = "" if tg else alert("Your Telegram is not linked yet - <a href='/link-telegram' style='color:#d8b4fe'>link it</a> to receive scalps.", "error")
         pw = "<div style='color:#fbbf24;font-size:11px;margin-top:6px'>🛑 Protection pause: the bot is holding back new scalps after a losing run.</div>" if paused else ""
         is_admin = email == "admin@agent35.com"
         admin_link = "<a href='/creator' class='btn-secondary' style='background:#f59e0b;color:white;font-weight:700;border-color:#f59e0b'>👑 Creator Panel</a>" if is_admin else ""
         pc = lambda t, v: f"<div><div style='font-size:9px;color:#7c6fa3'>{t}</div><div style='font-weight:700;font-size:12px;color:{_col(v)}'>{_money(v)}</div></div>"
         content = f"""<div style='max-width:1600px;margin:0 auto;padding:14px 14px 0'>{warn}</div>
 <div class='main'>
-<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{_col(s_all['pnl'])}'>{_money(s_all['pnl'])}</div><div style='background:#0e0820;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'>{pc('TODAY', per['today'])}{pc('WEEK', per['week'])}{pc('MONTH', per['month'])}{pc('YEAR', per['year'])}</div><div class='card-sub'>⚡ SCALP MODE - in and out within an hour<br>Net result: {s_all['net_r']:+.2f}R</div></div>
-<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}{(' • ' + str(len(waiting)) + ' awaiting your TOOK/SKIP') if waiting else ''}<br>Status: {status}<br>Last signal: {esc(_last_sig(st))}<br>Last scan: {esc(str(last or 'never')[:19].replace('T',' '))} UTC</div>{pw}</div>
-<div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>${us['balance']:,.0f}</div><div class='card-sub'>Risk: {us['risk_pct']:g}% per scalp • Max {us['max_per_day']} signals/day<br>Pairs: {esc(', '.join(us['symbols']))}<br>Sessions: {esc(', '.join(us['sessions']))} • Smooth: {'on' if us['smooth'] else 'off'}<br>Separate from your Agent 35 account<br><a href='/a45/settings' style='color:#c084fc;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
+<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{_col(s_all['pnl'])}'>{_money(s_all['pnl'])}</div><div style='background:#0e0820;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'>{pc('TODAY', per['today'])}{pc('WEEK', per['week'])}{pc('MONTH', per['month'])}{pc('YEAR', per['year'])}</div><div class='card-sub'>Net result: {s_all['net_r']:+.2f}R</div></div>
+<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}{(' • ' + str(len(waiting)) + ' awaiting your TOOK/SKIP') if waiting else ''}</div>{pw}</div>
+<div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>${us['balance']:,.0f}</div><div class='card-sub'>Risk: {us['risk_pct']:g}% per scalp • Max {us['max_per_day']} signals/day<br>Pairs: {esc(', '.join(us['symbols']))}<br>Sessions: {esc(', '.join(us['sessions']))} • Smooth: {'on' if us['smooth'] else 'off'}<br><a href='/a45/settings' style='color:#c084fc;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
 <div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/a45/signals' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/a45/test' class='btn-secondary' style='border-color:#a855f7;color:#d8b4fe'>🧪 Test Agent 45 Signal</a><a href='/a45/export' class='btn-secondary'>📥 Export Journal CSV</a><a href='/a45/clear' class='btn-secondary' style='color:#ef4444'>Clear Open Scalps ({len(opn)})</a>{admin_link}</div></div>
 </div>
 <div style='max-width:1600px;margin:0 auto;padding:0 14px 14px'>
 <div class='table-card'><h3 style='margin:0 0 10px;font-size:14px;font-weight:800'>Open scalps</h3><table><tr><th>Pair</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th><th>Progress</th></tr>{opn_html}</table></div>
-<div class='table-card' style='margin-top:12px'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px'><h3 style='margin:0;font-size:14px;font-weight:800'>Recent Activity - ⚡ SCALP MODE</h3><span style='font-size:11px;color:#b4a7d6;background:#0e0820;padding:5px 10px;border-radius:20px'>{wins}W / {losses}L • {s_all['win']:.0f}% WR</span></div><table><tr><th>Closed (UTC)</th><th>Pair</th><th>Side</th><th>Exit</th><th>R</th><th>P/L</th></tr>{rows}</table></div>
-<p style='color:#7c6fa3;font-size:11px;line-height:1.5;margin-top:12px'>{esc(_feed_note())} Agent 45 sends signals only - it never places orders. Scalps are in and out within minutes to an hour, so act fast and skip any scalp whose price has already moved. Trading costs (spread/fees) decide whether scalping pays, so Agent 45 skips setups where costs are too big. Not financial advice.</p></div>"""
+<div class='table-card' style='margin-top:12px'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px'><h3 style='margin:0;font-size:14px;font-weight:800'>Recent Activity</h3><span style='font-size:11px;color:#b4a7d6;background:#0e0820;padding:5px 10px;border-radius:20px'>{wins}W / {losses}L • {s_all['win']:.0f}% WR</span></div><table><tr><th>Closed (UTC)</th><th>Pair</th><th>Side</th><th>Exit</th><th>R</th><th>P/L</th></tr>{rows}</table></div>
+</div>"""
         return layout(content, "A45 Dashboard")
 
     @app.route("/a45/journal")
@@ -913,9 +925,9 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
             calls[day0] = calls.get(day0, 0) + used_credit; ctx.save_json(ctx.STATE, st)
         note = alert("🔒 Agent 45 is still being tested - this page shows what it sees right now, but it will not send you signals yet.", "info") if LOCKED else ""
         content = f"""<div style='max-width:1600px;margin:0 auto;padding:14px'>{note}
-<div class='table-card'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px'><div><h2 style='font-size:16px;font-weight:800;margin:0'>⚡ Scalp Scan - your Agent 45 pairs</h2><p style='font-size:11px;color:#7c6fa3;margin:4px 0 0'>Live 1-minute check of the pairs you picked in A45 Settings. A scalp fires only when every check passes. Refreshes data at most once a minute per pair.</p></div><a href='/a45/signals' style='background:var(--panel-2);border:1px solid var(--border);color:white;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:11px'>↻ Refresh</a></div>
+<div class='table-card'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px'><div><h2 style='font-size:16px;font-weight:800;margin:0'>⚡ Scalp Scan - your Agent 45 pairs</h2></div><a href='/a45/signals' style='background:var(--panel-2);border:1px solid var(--border);color:white;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:11px'>↻ Refresh</a></div>
 <table><tr><th>Pair</th><th>5m trend</th><th>1m trend</th><th>RSI</th><th>Cost</th><th>Status</th></tr>{rows or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:20px'>Pick pairs in A45 Settings.</td></tr>"}</table>
-<p style='font-size:11px;color:#7c6fa3;margin-top:10px'>{esc(_feed_note())}</p></div></div>"""
+</div></div>"""
         return layout(content, "A45 All Signals")
 
     @app.route("/a45/settings", methods=["GET", "POST"])
@@ -946,13 +958,13 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         content = f"""<div style='max-width:640px;margin:0 auto;padding:14px'>{msg}
 <form method='POST'><fieldset {'disabled' if LOCKED else ''} style='border:0;padding:0;margin:0;opacity:{0.5 if LOCKED else 1}'>
 <div class='card'><div class='card-title'>Agent 45 scalping</div><select name='enabled' style='{inp}'><option value='no' {'selected' if not us['enabled'] else ''}>⚪ Off</option><option value='yes' {'selected' if us['enabled'] else ''}>⚡ On - send me scalps on Telegram</option></select></div>
-<div class='card' style='margin-top:12px'><div class='card-title'>Scalp account size (USD)</div><input name='balance' type='number' step='1' min='10' value='{us['balance']:g}' style='{inp}'><div style='font-size:11px;color:#b4a7d6;margin-top:6px'>Separate from your Agent 35 account. Used for lot sizing in Agent 45 messages.</div></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Scalp account size (USD)</div><input name='balance' type='number' step='1' min='10' value='{us['balance']:g}' style='{inp}'></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Risk per scalp (%)</div><input name='risk_pct' type='number' step='0.1' min='0.1' max='5' value='{us['risk_pct']:g}' style='{inp}'></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Max scalp signals per day</div><input name='max_per_day' type='number' min='1' max='50' value='{us['max_per_day']}' style='{inp}'></div>
-<div class='card' style='margin-top:12px'><div class='card-title'>Pairs (same list as Agent 35 - pick up to {A45_MAX_SYMBOLS_PER_USER})</div><div style='display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:2px 10px'>{boxes}</div><div style='font-size:11px;color:#b4a7d6;margin-top:8px'>Gold is the default: in testing it was the only pair where trading costs are small enough for scalping to pay. Other pairs will rarely signal because their spreads are too big for a scalp. Every pair uses one data credit per minute.</div></div>
-<div class='card' style='margin-top:12px'><div class='card-title'>Sessions - when to receive scalps</div><div style='display:flex;flex-direction:column;gap:8px;margin-top:10px'>{"".join(f"<label style='display:flex;align-items:center;gap:8px;background:#0e0820;border:1px solid #2d1f52;padding:10px 12px;border-radius:10px;font-size:12px'><input type='checkbox' name='sessions' value='{nm}' {'checked' if nm in us['sessions'] else ''}> <b>{nm}</b> <span style='color:#7c6fa3'>{(SESSION_HOURS_UTC[nm][0]+2)%24:02d}:00-{(SESSION_HOURS_UTC[nm][1]+2)%24:02d}:00 SAST</span></label>" for nm in ALL_SESSIONS)}</div><div style='font-size:11px;color:#b4a7d6;margin-top:8px;line-height:1.4'>You only get new scalps while one of your chosen sessions is open (scalps you already took keep being tracked). Same sessions as Agent 35. Pick all three for scalps around the clock.</div></div>
-<div class='card' style='margin-top:12px'><div class='card-title'>Smooth mode - move to breakeven</div><select name='smooth' style='{inp}'><option value='no' {'selected' if not us['smooth'] else ''}>⚪ Off - I leave the stop where it is (recommended)</option><option value='yes' {'selected' if us['smooth'] else ''}>🔒 On - tell me when to move my stop</option></select><div style='font-size:11px;color:#b4a7d6;margin-top:8px;line-height:1.4'>When ON, Agent 45 tells you to move your stop to breakeven at +1R and to lock profit near the target. Honest note: in testing on gold, scalps made more profit with this OFF (+11R vs +4R over 3 months), because scalps often pull back to the entry before running. Turn it on if you prefer fewer full losses.</div></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Pairs (up to {A45_MAX_SYMBOLS_PER_USER})</div><div style='display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:2px 10px'>{boxes}</div></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Sessions</div><div style='display:flex;flex-direction:column;gap:8px;margin-top:10px'>{"".join(f"<label style='display:flex;align-items:center;gap:8px;background:#0e0820;border:1px solid #2d1f52;padding:10px 12px;border-radius:10px;font-size:12px'><input type='checkbox' name='sessions' value='{nm}' {'checked' if nm in us['sessions'] else ''}> <b>{nm}</b> <span style='color:#7c6fa3'>{(SESSION_HOURS_UTC[nm][0]+2)%24:02d}:00-{(SESSION_HOURS_UTC[nm][1]+2)%24:02d}:00 SAST</span></label>" for nm in ALL_SESSIONS)}</div></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Smooth mode</div><select name='smooth' style='{inp}'><option value='no' {'selected' if not us['smooth'] else ''}>⚪ Off (recommended)</option><option value='yes' {'selected' if us['smooth'] else ''}>🔒 On - tell me when to move my stop</option></select></div>
 <button type='submit' style='width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:white;font-weight:800;margin-top:12px'>Save Agent 45 settings</button></fieldset></form>
 <a href='/a45/test' style='display:block;text-align:center;padding:13px;border-radius:12px;border:1px solid #a855f7;color:#d8b4fe;text-decoration:none;font-weight:700;margin-top:12px'>🧪 Send me a test signal</a>
-<p style='font-size:11px;color:#7c6fa3;margin-top:12px'>Telegram is shared with Agent 35 - <a href='/link-telegram' style='color:#d8b4fe'>manage link</a>.</p></div>"""
+</div>"""
         return layout(content, "A45 Settings")
