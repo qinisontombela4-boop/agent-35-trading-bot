@@ -708,11 +708,30 @@ def get_ref_count_and_auto_upgrade(referrer_email):
     ref_data[referrer_email]={"code":referrer_code,"count":count,"paid_count":count,"free_eligible":count>=10,"updated":datetime.now().isoformat()}
     save_json(REFERRAL_FILE, ref_data); return count
 
-def calculate_pnl_stats(journal):
+def convert_amount(amount, from_ccy, to_ccy):
+    """Money in from_ccy expressed in to_ccy (fixed rates in ACCOUNT_TO_USD; override with USDZAR_RATE etc.). Unknown currency = no change."""
+    try: a = float(amount)
+    except (TypeError, ValueError): return 0.0
+    if not to_ccy or from_ccy == to_ccy: return a
+    f = ACCOUNT_TO_USD.get(from_ccy); t = ACCOUNT_TO_USD.get(to_ccy)
+    return a * f / t if f and t else a
+
+def journal_currencies(journal, to_ccy):
+    """Other currencies this journal holds trades in (so the page can say the totals were converted)."""
+    return sorted({(j.get("currency") or "ZAR") for j in journal} - {to_ccy})
+
+def pnl_note(journal, to_ccy):
+    others = journal_currencies(journal, to_ccy)
+    if not others: return ""
+    rates = ", ".join(f"1 {c} = {convert_amount(1, c, to_ccy):.4g} {to_ccy}" for c in others)
+    return f"<div style='font-size:11px;color:#94a3b8;margin:6px 0'>Totals are shown in {to_ccy}. Trades made while your account was in {', '.join(others)} are converted at a fixed rate ({rates}); each row below keeps the amount in the currency it was traded in.</div>"
+
+def calculate_pnl_stats(journal, to_ccy=None):
     now=datetime.now(); today_str=now.strftime("%Y-%m-%d"); week_start=(now - timedelta(days=now.weekday())).strftime("%Y-%m-%d"); month_str=now.strftime("%Y-%m"); year_str=now.strftime("%Y")
     stats={"total_trades":0,"wins":0,"losses":0,"be":0,"win_rate":0,"daily":0,"weekly":0,"monthly":0,"yearly":0,"total_pnl":0}
     for j in journal:
         result=j.get("result",""); pnl=j.get("pnl",0); date=j.get("date",today_str)
+        if to_ccy: pnl=convert_amount(pnl, j.get("currency") or "ZAR", to_ccy)
         try:
             if "WIN" in result.upper(): stats["wins"]+=1; stats["total_trades"]+=1
             elif "LOSS" in result.upper(): stats["losses"]+=1; stats["total_trades"]+=1
@@ -1203,7 +1222,7 @@ def dashboard():
     journal=[j for j in load_json(JOURNAL_FILE, list) if j.get("email")==email]
     tg_users=load_json(TG_FILE, dict); tracked_count=user_tracked_count(email)
     is_admin=email=="admin@agent35.com"; ref_count=get_ref_count_and_auto_upgrade(email)
-    stats=calculate_pnl_stats(journal); curr_sym=get_currency_symbol(user_settings.get("currency","ZAR"))
+    stats=calculate_pnl_stats(journal, user_settings.get("currency","ZAR")); curr_sym=get_currency_symbol(user_settings.get("currency","ZAR"))
     mode=user_settings.get("trading_mode","regular")
     rows=""
     if not journal: rows="<tr><td colspan=5 style='text-align:center;color:#64748b;padding:24px'>No trades yet. Take first signal via Telegram.</td></tr>"
@@ -1211,7 +1230,7 @@ def dashboard():
         for t in reversed(journal[-6:]):
             cls="pill-took" if t.get("status") in ("TOOK","BE") else "pill-win" if "WIN" in t.get("result","") else "pill-loss"
             pnl=t.get("pnl",0)
-            rows+=f"<tr><td style='color:#94a3b8'>{t.get('time')}</td><td style='font-weight:700'>{t.get('symbol')}</td><td><span class='pill {cls}'>{t.get('status')}</span></td><td>{t.get('result')}</td><td style='font-weight:700'>{curr_sym}{pnl}</td></tr>"
+            rows+=f"<tr><td style='color:#94a3b8'>{t.get('time')}</td><td style='font-weight:700'>{t.get('symbol')}</td><td><span class='pill {cls}'>{t.get('status')}</span></td><td>{t.get('result')}</td><td style='font-weight:700'>{get_currency_symbol(t.get('currency') or 'ZAR')}{pnl}</td></tr>"
     tg_status="✅ Connected" if email in tg_users else "⚠️ Not linked"
     pnl_color="#10b981" if stats['total_pnl']>=0 else "#ef4444"
     admin_link="<a href='/creator' class='btn-secondary' style='background:#f59e0b;color:white;font-weight:700;border-color:#f59e0b'>👑 Creator Panel</a>" if is_admin else ""
@@ -1219,7 +1238,7 @@ def dashboard():
     content=f"""
 <div class='main'>
 {_open_trades_html(email, curr_sym)}
-<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{pnl_color}'>{curr_sym}{stats['total_pnl']:.2f}</div><div style='background:#0b1220;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'><div><div style='font-size:9px;color:#64748b'>TODAY</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['daily']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>WEEK</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['weekly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>MONTH</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['monthly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>YEAR</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['yearly']:.2f}</div></div></div><div class='card-sub'>{mode_badge}<br>Score /10: needs {REGULAR_MIN_SCORE}+ (7=strong, 8+=A+)</div></div>
+<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{pnl_color}'>{curr_sym}{stats['total_pnl']:.2f}</div>{pnl_note(journal, user_settings.get('currency','ZAR'))}<div style='background:#0b1220;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'><div><div style='font-size:9px;color:#64748b'>TODAY</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['daily']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>WEEK</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['weekly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>MONTH</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['monthly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>YEAR</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['yearly']:.2f}</div></div></div><div class='card-sub'>{mode_badge}<br>Score /10: needs {REGULAR_MIN_SCORE}+ (7=strong, 8+=A+)</div></div>
 <div class='card'><div class='card-title'>Performance</div><div class='card-value'>{stats['total_trades']} Trades • {stats['win_rate']}% WR</div><div class='card-sub'>✅ Wins: {stats['wins']} ❌ Losses: {stats['losses']} ➖ BE: {stats['be']}<br><br>Telegram: {tg_status}<br>Referrals: {ref_count}/10 free lifetime<br>Tracked: {tracked_count}/{MAX_TRACKED} active (limit 6)</div></div>
 <div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>{curr_sym}{user_settings.get('account_size',142)}</div><div class='card-sub'>Lot Size: {user_settings.get('lot_size',0.01)} • Lev {user_settings.get('leverage','1:500')}<br>Risk: {user_settings.get('risk_percent',1)}% • RR 1:{user_settings.get('rr_ratio',2.0)}<br>Currency: {user_settings.get('currency','ZAR')} {curr_sym}<br>Mode: {mode.upper()} - All strategies as ONE<br><a href='/settings' style='color:#10b981;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
 <div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/dashboard-scan' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/test-telegram' class='btn-secondary'>📤 Test Telegram</a><a href='/link-telegram' class='btn-secondary'>🔗 Link Telegram</a><a href='/export-journal' class='btn-secondary'>📥 Export Journal CSV</a><a href='/clear-tracked' class='btn-secondary' style='color:#ef4444'>Clear Tracked ({tracked_count}/{MAX_TRACKED})</a>{admin_link}</div></div>
@@ -1247,7 +1266,7 @@ def settings_page():
 <form method='post'>
 <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:16px'>
 <div class='card' style='border:2px solid #10b981'><div class='card-title'>Trading Mode</div><input type='hidden' name='trading_mode' value='regular'><div style='margin-top:8px;font-weight:800;font-size:13px'>🎯 REGULAR (SMC)</div><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.5'>Daily bias + 1H order block + 15m/5m entry - Score {REGULAR_MIN_SCORE}+ sends. Fast scalping now lives in its own mode: tap <b>⚡ Agent 45</b> at the top of the page.</div></div>
-<div class='card'><div class='card-title'>Currency</div><select name='currency' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'>{currency_options}</select></div>
+<div class='card'><div class='card-title'>Currency</div><select name='currency' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'>{currency_options}</select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Changing currency does not convert your account size - update <b>Account size</b> to the amount in the new currency. Past trades keep their own currency and are converted for the totals.</div></div>
 <div class='card'><div class='card-title'>Account Size</div><input name='account_size' type='number' step='0.01' value='{s.get('account_size',142)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'></div>
 <div class='card'><div class='card-title'>Lot Size</div><input name='lot_size' type='number' step='0.01' value='{s.get('lot_size',0.01)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'></div>
 <div class='card'><div class='card-title'>Risk % per trade (recommended {RECOMMENDED_RISK_PERCENT:g}%, max {MAX_RISK_PERCENT:g}%)</div><input name='risk_percent' type='number' step='0.1' min='0.1' max='{MAX_RISK_PERCENT:g}' value='{s.get('risk_percent',1)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'><div style='margin-top:8px;font-size:12px;color:#f59e0b'>Above {RECOMMENDED_RISK_PERCENT:g}% a losing streak can hurt fast: 5 losses in a row at 10% costs about 41% of the account.</div></div>
@@ -1653,7 +1672,7 @@ def journal_page():
     # scoped to this user's own entries now, same as /dashboard.
     journal=[j for j in load_json(JOURNAL_FILE, list) if j.get("email")==email]
     user_set=get_user_settings(email); curr_sym=get_currency_symbol(user_set.get("currency","ZAR"))
-    stats=calculate_pnl_stats(journal); period=request.args.get("period","all"); now=datetime.now()
+    stats=calculate_pnl_stats(journal, user_set.get("currency","ZAR")); period=request.args.get("period","all"); now=datetime.now()
     if period=="today": filtered=[j for j in journal if j.get("date")==now.strftime("%Y-%m-%d")]
     elif period=="week":
         week_start=(now - timedelta(days=now.weekday())).strftime("%Y-%m-%d")
@@ -1661,7 +1680,7 @@ def journal_page():
     elif period=="month": filtered=[j for j in journal if j.get("date","").startswith(now.strftime("%Y-%m"))]
     elif period=="year": filtered=[j for j in journal if j.get("date","").startswith(now.strftime("%Y"))]
     else: filtered=journal
-    rows="".join([f"<tr><td>{j.get('time')}</td><td style='font-weight:700'>{j.get('symbol')}</td><td><span class='pill {('pill-win' if 'WIN' in j.get('result','') else 'pill-loss' if 'LOSS' in j.get('result','') else 'pill-took')}'>{j.get('status')}</span></td><td>{j.get('result')}</td><td style='font-weight:700'>{curr_sym}{j.get('pnl',0)}</td><td style='color:#64748b'>{j.get('date','')}</td></tr>" for j in reversed(filtered[-200:])])
+    rows="".join([f"<tr><td>{j.get('time')}</td><td style='font-weight:700'>{j.get('symbol')}</td><td><span class='pill {('pill-win' if 'WIN' in j.get('result','') else 'pill-loss' if 'LOSS' in j.get('result','') else 'pill-took')}'>{j.get('status')}</span></td><td>{j.get('result')}</td><td style='font-weight:700'>{get_currency_symbol(j.get('currency') or 'ZAR')}{j.get('pnl',0)}</td><td style='color:#64748b'>{j.get('date','')}</td></tr>" for j in reversed(filtered[-200:])])
     def get_style(p): return "background:#10b981;color:white;border:1px solid #10b981" if period==p else "background:#151e32;border:1px solid #1e293b;color:#94a3b8"
     content=f"""<div style='max-width:1400px;margin:0 auto;padding:14px'>
 <div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px'><h1 style='font-size:20px;font-weight:900;margin:0'>Journal - Unified Scores {MIN_SCORE}+ Send</h1><a href='/export-journal' class='btn-secondary' style='margin:0;display:inline-block'>Export CSV</a></div>
@@ -1671,6 +1690,7 @@ def journal_page():
 <div class='card'><div class='card-title'>This Month</div><div class='card-value' style='font-size:18px'>{curr_sym}{stats['monthly']:.2f}</div></div>
 <div class='card'><div class='card-title'>Total PnL</div><div class='card-value' style='font-size:18px;color:{"#10b981" if stats['total_pnl']>=0 else "#ef4444"}'>{curr_sym}{stats['total_pnl']:.2f}</div></div>
 </div>
+{pnl_note(journal, user_set.get("currency","ZAR"))}
 <div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px'>
 <a href='/journal?period=all' style='padding:7px 14px;border-radius:20px;text-decoration:none;font-size:11px;font-weight:600;{get_style("all")}'>All</a>
 <a href='/journal?period=today' style='padding:7px 14px;border-radius:20px;text-decoration:none;font-size:11px;font-weight:600;{get_style("today")}'>Today</a>
@@ -2039,8 +2059,8 @@ def export_journal():
     if not session.get("user"): return redirect("/login")
     journal=load_json(JOURNAL_FILE, list)
     if session.get("user")!="admin@agent35.com": journal=[j for j in journal if j.get("email")==session.get("user")]   # each user exports only their own trades
-    output=io.StringIO(); writer=csv.writer(output); writer.writerow(["Time","Symbol","Status","Result","PnL","Date"])
-    for j in journal: writer.writerow([j.get("time",""),j.get("symbol",""),j.get("status",""),j.get("result",""),j.get("pnl",0),j.get("date","")])
+    output=io.StringIO(); writer=csv.writer(output); writer.writerow(["Time","Symbol","Status","Result","PnL","Currency","Date"])
+    for j in journal: writer.writerow([j.get("time",""),j.get("symbol",""),j.get("status",""),j.get("result",""),j.get("pnl",0),j.get("currency") or "ZAR",j.get("date","")])
     return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition":"attachment;filename=journal.csv"})
 
 @app.route("/test-telegram")
