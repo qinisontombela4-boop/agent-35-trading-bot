@@ -66,7 +66,8 @@ def td_budget_status():
     return {"day_utc": _TD["day"], "calls_today": _TD["calls"], "daily_limit": per_day,
             "calls_last_minute": len(mins), "per_minute_limit": per_min, "keys": len(KEYS),
             "paused": now < _TD["blocked_until"], "paused_reason": _TD["blocked_reason"] if now < _TD["blocked_until"] else "",
-            "quota_hits_today": _TD["quota_hits_today"], "errors_today": _TD["errors_today"], "last_error": _TD["last_error"]}
+            "quota_hits_today": _TD["quota_hits_today"], "errors_today": _TD["errors_today"], "last_error": _TD["last_error"],
+            "rejected_symbols": sorted({k[0] for k in _BAD_SYM if time.time() - _BAD_SYM[k][0] < 1800})}
 
 def td_budget_available():
     """True when one more API call is allowed right now (used by the scan to stop early instead of burning errors)."""
@@ -91,6 +92,7 @@ def td_set_patience(seconds):
 
 # ---- per-key tracking: skip a key that is full for this minute or dead for today, instead of rotating blindly ----
 _KEYST = {}
+_BAD_SYM = {}      # (symbol, interval) -> (time, message) for symbols the feed rejects
 def _KS(key):
     return _KEYST.setdefault(key, {"mins": [], "hold": 0.0, "dead_day": None})
 
@@ -136,6 +138,9 @@ def td_request(symbol, interval, outputsize=50):
     if len(_TD["mins"]) >= per_min: return {"code":429,"message":"per-minute data budget used - will retry on the next run","local":True}
     if _TD["calls"] >= per_day: return {"code":429,"message":"daily data budget used (credits reset 00:00 UTC)","local":True}
     td_symbol=SYMBOL_MAP.get(symbol,symbol); last_error=None
+    _bs = _BAD_SYM.get((symbol, interval))
+    if _bs and time.time() - _bs[0] < 1800:       # known-bad for ~30 min: no call, no credits
+        return {"code": 400, "message": f"{symbol} not available from the data feed: {_bs[1]}", "local": True}
     for _ in range(len(KEYS)):
         key=_pick_key(time.time())
         if key is None:
@@ -150,6 +155,10 @@ def td_request(symbol, interval, outputsize=50):
                 continue
             if "values" in r: return r
             last_error=r
+            # A bad symbol / unsupported-on-this-plan error is the same on EVERY key. Retrying it on all keys burned up to 9 credits
+            # per call and made the local budget say "used up" while Twelve Data itself still had credits. Stop, and remember it.
+            if r.get("code") in (400, 404, 403) and "key" not in str(r.get("message", "")).lower():
+                _BAD_SYM[(symbol, interval)] = (time.time(), str(r.get("message", ""))[:160]); break
         except Exception as e: last_error={"code":500,"message":str(e)}; continue
     last_error = last_error if last_error else {"code":500,"message":"fail"}
     _td_note_error(last_error, time.time())
