@@ -716,16 +716,6 @@ def convert_amount(amount, from_ccy, to_ccy):
     f = ACCOUNT_TO_USD.get(from_ccy); t = ACCOUNT_TO_USD.get(to_ccy)
     return a * f / t if f and t else a
 
-def journal_currencies(journal, to_ccy):
-    """Other currencies this journal holds trades in (so the page can say the totals were converted)."""
-    return sorted({(j.get("currency") or "ZAR") for j in journal} - {to_ccy})
-
-def pnl_note(journal, to_ccy):
-    others = journal_currencies(journal, to_ccy)
-    if not others: return ""
-    rates = ", ".join(f"1 {c} = {convert_amount(1, c, to_ccy):.4g} {to_ccy}" for c in others)
-    return f"<div style='font-size:11px;color:#94a3b8;margin:6px 0'>Totals are shown in {to_ccy}. Trades made while your account was in {', '.join(others)} are converted at a fixed rate ({rates}); each row below keeps the amount in the currency it was traded in.</div>"
-
 def calculate_pnl_stats(journal, to_ccy=None):
     now=datetime.now(); today_str=now.strftime("%Y-%m-%d"); week_start=(now - timedelta(days=now.weekday())).strftime("%Y-%m-%d"); month_str=now.strftime("%Y-%m"); year_str=now.strftime("%Y")
     stats={"total_trades":0,"wins":0,"losses":0,"be":0,"win_rate":0,"daily":0,"weekly":0,"monthly":0,"yearly":0,"total_pnl":0}
@@ -1238,12 +1228,12 @@ def dashboard():
     content=f"""
 <div class='main'>
 {_open_trades_html(email, curr_sym)}
-<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{pnl_color}'>{curr_sym}{stats['total_pnl']:.2f}</div>{pnl_note(journal, user_settings.get('currency','ZAR'))}<div style='background:#0b1220;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'><div><div style='font-size:9px;color:#64748b'>TODAY</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['daily']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>WEEK</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['weekly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>MONTH</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['monthly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>YEAR</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['yearly']:.2f}</div></div></div><div class='card-sub'>{mode_badge}<br>Score /10: needs {REGULAR_MIN_SCORE}+ (7=strong, 8+=A+)</div></div>
-<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{stats['total_trades']} Trades • {stats['win_rate']}% WR</div><div class='card-sub'>✅ Wins: {stats['wins']} ❌ Losses: {stats['losses']} ➖ BE: {stats['be']}<br><br>Telegram: {tg_status}<br>Referrals: {ref_count}/10 free lifetime<br>Tracked: {tracked_count}/{MAX_TRACKED} active (limit 6)</div></div>
-<div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>{curr_sym}{user_settings.get('account_size',142)}</div><div class='card-sub'>Lot Size: {user_settings.get('lot_size',0.01)} • Lev {user_settings.get('leverage','1:500')}<br>Risk: {user_settings.get('risk_percent',1)}% • RR 1:{user_settings.get('rr_ratio',2.0)}<br>Currency: {user_settings.get('currency','ZAR')} {curr_sym}<br>Mode: {mode.upper()} - All strategies as ONE<br><a href='/settings' style='color:#10b981;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
+<div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{pnl_color}'>{curr_sym}{stats['total_pnl']:.2f}</div><div style='background:#0b1220;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'><div><div style='font-size:9px;color:#64748b'>TODAY</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['daily']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>WEEK</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['weekly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>MONTH</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['monthly']:.2f}</div></div><div><div style='font-size:9px;color:#64748b'>YEAR</div><div style='font-weight:700;font-size:12px'>{curr_sym}{stats['yearly']:.2f}</div></div></div></div>
+<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{stats['total_trades']} Trades • {stats['win_rate']}% WR</div><div class='card-sub'>✅ Wins: {stats['wins']} ❌ Losses: {stats['losses']} ➖ BE: {stats['be']}<br><br>Telegram: {tg_status}</div></div>
+<div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>{curr_sym}{user_settings.get('account_size',142)}</div><div class='card-sub'>Lot Size: {user_settings.get('lot_size',0.01)} • Lev {user_settings.get('leverage','1:500')}<br>Risk: {user_settings.get('risk_percent',1)}% • RR 1:{user_settings.get('rr_ratio',2.0)}<br>Currency: {user_settings.get('currency','ZAR')} {curr_sym}<br><a href='/settings' style='color:#10b981;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
 <div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/dashboard-scan' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/test-telegram' class='btn-secondary'>📤 Test Telegram</a><a href='/link-telegram' class='btn-secondary'>🔗 Link Telegram</a><a href='/export-journal' class='btn-secondary'>📥 Export Journal CSV</a><a href='/clear-tracked' class='btn-secondary' style='color:#ef4444'>Clear Tracked ({tracked_count}/{MAX_TRACKED})</a>{admin_link}</div></div>
 </div>
-<div style='max-width:1600px;margin:0 auto;padding:0 14px 14px'><div class='table-card'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px'><h3 style='margin:0;font-size:14px;font-weight:800'>Recent Activity - {mode_badge}</h3><span style='font-size:11px;color:#64748b;background:#0b1220;padding:5px 10px;border-radius:20px'>{stats['wins']}W / {stats['losses']}L • {stats['win_rate']}% WR</span></div><table><tr><th>Time</th><th>Symbol</th><th>Status</th><th>Result</th><th>PnL</th></tr>{rows}</table></div></div>
+<div style='max-width:1600px;margin:0 auto;padding:0 14px 14px'><div class='table-card'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px'><h3 style='margin:0;font-size:14px;font-weight:800'>Recent Activity</h3><span style='font-size:11px;color:#64748b;background:#0b1220;padding:5px 10px;border-radius:20px'>{stats['wins']}W / {stats['losses']}L • {stats['win_rate']}% WR</span></div><table><tr><th>Time</th><th>Symbol</th><th>Status</th><th>Result</th><th>PnL</th></tr>{rows}</table></div></div>
 """
     return pro_layout(content,"Dashboard", is_admin=is_admin)
 
@@ -1261,28 +1251,28 @@ def settings_page():
     curr=s.get('currency','ZAR'); mode=s.get('trading_mode','regular')
     currency_options="".join([f"<option value='{code}' {'selected' if curr==code else ''}>{code} - {info['symbol']} {info['name']}</option>" for code,info in CURRENCY_MAP.items()])
     content=f"""<div style='max-width:1100px;margin:0 auto;padding:14px'>
-<h1 style='font-size:20px;font-weight:900;margin-bottom:4px'>Settings - Agent 35</h1><p style='color:#64748b;font-size:12px;margin-top:0'>One SMC strategy scored 0-10. Score {MIN_SCORE}+ sends. Scalping is handled by Agent 45.</p>
-<div style='display:grid;grid-template-columns:1fr;gap:12px;margin-top:12px'>{_open_trades_html(email, get_currency_symbol(s.get('currency','ZAR'))) or "<div class='card'><div class='card-title'>Open trades</div><div style='font-size:11px;color:#94a3b8;margin-top:4px'>No open trades. When you take a trade and later close it yourself, you can tell the bot here (or with the Telegram button / /close).</div></div>"}</div>
+<h1 style='font-size:20px;font-weight:900;margin-bottom:4px'>Settings - Agent 35</h1>
+<div style='display:grid;grid-template-columns:1fr;gap:12px;margin-top:12px'>{_open_trades_html(email, get_currency_symbol(s.get('currency','ZAR')))}</div>
 <form method='post'>
 <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:16px'>
-<div class='card' style='border:2px solid #10b981'><div class='card-title'>Trading Mode</div><input type='hidden' name='trading_mode' value='regular'><div style='margin-top:8px;font-weight:800;font-size:13px'>🎯 REGULAR (SMC)</div><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.5'>Daily bias + 1H order block + 15m/5m entry - Score {REGULAR_MIN_SCORE}+ sends. Fast scalping now lives in its own mode: tap <b>⚡ Agent 45</b> at the top of the page.</div></div>
-<div class='card'><div class='card-title'>Currency</div><select name='currency' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'>{currency_options}</select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Changing currency does not convert your account size - update <b>Account size</b> to the amount in the new currency. Past trades keep their own currency and are converted for the totals.</div></div>
+<input type='hidden' name='trading_mode' value='regular'>
+<div class='card'><div class='card-title'>Currency</div><select name='currency' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'>{currency_options}</select></div>
 <div class='card'><div class='card-title'>Account Size</div><input name='account_size' type='number' step='0.01' value='{s.get('account_size',142)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'></div>
 <div class='card'><div class='card-title'>Lot Size</div><input name='lot_size' type='number' step='0.01' value='{s.get('lot_size',0.01)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'></div>
-<div class='card'><div class='card-title'>Risk % per trade (recommended {RECOMMENDED_RISK_PERCENT:g}%, max {MAX_RISK_PERCENT:g}%)</div><input name='risk_percent' type='number' step='0.1' min='0.1' max='{MAX_RISK_PERCENT:g}' value='{s.get('risk_percent',1)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'><div style='margin-top:8px;font-size:12px;color:#f59e0b'>Above {RECOMMENDED_RISK_PERCENT:g}% a losing streak can hurt fast: 5 losses in a row at 10% costs about 41% of the account.</div></div>
-<div class='card'><div class='card-title'>Leverage</div><select name='leverage' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'>{"".join([f"<option value='1:{lv}' {'selected' if s.get('leverage','1:500')==f'1:{lv}' else ''}>1:{lv}</option>" for lv in [10,20,30,50,100,200,400,500,1000,2000]])}</select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Caps how large a position your account can actually margin — if this is too low for your lot size, SL/TP will size the trade down automatically and flag it in the Telegram message.</div></div>
-<div class='card'><div class='card-title'>Risk Reward</div><select name='rr_ratio' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='1.5' {'selected' if str(s.get('rr_ratio'))=='1.5' else ''}>1:1.5 Scalp</option><option value='2' {'selected' if str(s.get('rr_ratio')) in ('2','2.0') else ''}>1:2 Recommended (best tested)</option><option value='2.5' {'selected' if str(s.get('rr_ratio'))=='2.5' else ''}>1:2.5</option><option value='3' {'selected' if str(s.get('rr_ratio'))=='3' else ''}>1:3 SMC</option></select></div>
-<div class='card' style='border:2px solid #ef444455'><div class='card-title'>Avoid News</div><select name='trade_news' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('trade_news',True) else ''}>🟢 Trade through news — no blackout</option><option value='no' {'selected' if not s.get('trade_news',True) else ''}>🔴 Avoid news — block signals + auto-flag tracked trades near high-impact events</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>When set to Avoid, new signals are blocked ±15min around real high-impact events for correlated symbols, and you'll get a Telegram alert ~30min before. See the <a href='/news' style='color:#10b981'>News</a> tab for the live calendar.</div></div>
-<div class='card'><div class='card-title'>Sessions - when to receive signals</div><div style='display:flex;flex-direction:column;gap:8px;margin-top:10px'>{"".join(f"<label style='display:flex;align-items:center;gap:8px;background:#0b1220;border:1px solid #1e293b;padding:10px 12px;border-radius:10px;font-size:12px;cursor:pointer'><input type='checkbox' name='sessions' value='{nm}' {'checked' if nm in s.get('sessions',[]) else ''}> <b>{nm}</b> <span style='color:#64748b'>{(SESSION_HOURS_UTC[nm][0]+2)%24:02d}:00-{(SESSION_HOURS_UTC[nm][1]+2)%24:02d}:00 SAST</span></label>" for nm in ALL_SESSIONS)}</div><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>You only get new signals while one of your chosen sessions is open (trades already open keep being tracked at any time). Pick all three for signals around the clock. </div></div>
-<div class='card'><div class='card-title'>Pullback trades (SMC)</div><select name='pullback_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('pullback_trades',False) else ''}>⚪ Off - only trade WITH the daily bias (recommended)</option><option value='yes' {'selected' if s.get('pullback_trades',False) else ''}>🧪 On - EXPERIMENTAL: also trade the 1H move toward the daily order block (lower win rate in testing)</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Regular mode only. When the daily bias is bullish but the 1H is bearish and falling toward an untaken bullish order block / liquidity (or the reverse), the bot also sends the 1H trade: a SELL when price retests a 1H bearish order block or sweeps premium highs and the 15m turns down, with the take profit at that order block / liquidity. These trades go AGAINST the daily bias for the length of the move, so they are labelled PULLBACK and are riskier than daily-bias trades. During the current test period pullbacks on every pair are sent (the bot keeps score of each pair to learn which ones work), only with a target within 4R. Turn off to trade only with the daily bias.</div></div>
+<div class='card'><div class='card-title'>Risk % per trade (recommended {RECOMMENDED_RISK_PERCENT:g}%, max {MAX_RISK_PERCENT:g}%)</div><input name='risk_percent' type='number' step='0.1' min='0.1' max='{MAX_RISK_PERCENT:g}' value='{s.get('risk_percent',1)}' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white'></div>
+<div class='card'><div class='card-title'>Leverage</div><select name='leverage' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'>{"".join([f"<option value='1:{lv}' {'selected' if s.get('leverage','1:500')==f'1:{lv}' else ''}>1:{lv}</option>" for lv in [10,20,30,50,100,200,400,500,1000,2000]])}</select></div>
+<div class='card'><div class='card-title'>Risk Reward</div><select name='rr_ratio' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='1.5' {'selected' if str(s.get('rr_ratio'))=='1.5' else ''}>1:1.5 Scalp</option><option value='2' {'selected' if str(s.get('rr_ratio')) in ('2','2.0') else ''}>1:2 (recommended)</option><option value='2.5' {'selected' if str(s.get('rr_ratio'))=='2.5' else ''}>1:2.5</option><option value='3' {'selected' if str(s.get('rr_ratio'))=='3' else ''}>1:3 SMC</option></select></div>
+<div class='card' style='border:2px solid #ef444455'><div class='card-title'>Avoid News</div><select name='trade_news' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('trade_news',True) else ''}>🟢 Trade through news — no blackout</option><option value='no' {'selected' if not s.get('trade_news',True) else ''}>🔴 Avoid news — block signals + auto-flag tracked trades near high-impact events</option></select></div>
+<div class='card'><div class='card-title'>Sessions</div><div style='display:flex;flex-direction:column;gap:8px;margin-top:10px'>{"".join(f"<label style='display:flex;align-items:center;gap:8px;background:#0b1220;border:1px solid #1e293b;padding:10px 12px;border-radius:10px;font-size:12px;cursor:pointer'><input type='checkbox' name='sessions' value='{nm}' {'checked' if nm in s.get('sessions',[]) else ''}> <b>{nm}</b> <span style='color:#64748b'>{(SESSION_HOURS_UTC[nm][0]+2)%24:02d}:00-{(SESSION_HOURS_UTC[nm][1]+2)%24:02d}:00 SAST</span></label>" for nm in ALL_SESSIONS)}</div></div>
+<div class='card'><div class='card-title'>Pullback trades (SMC)</div><select name='pullback_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('pullback_trades',False) else ''}>⚪ Off - only trade WITH the daily bias (recommended)</option><option value='yes' {'selected' if s.get('pullback_trades',False) else ''}>On - also trade the 1H move toward the daily order block</option></select></div>
 </div>
-<div class='card'><div class='card-title'>Trades bigger than my risk</div><select name='allow_over_risk' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('allow_over_risk',False) else ''}>🛡️ Off - only send trades within my risk % (recommended)</option><option value='yes' {'selected' if s.get('allow_over_risk',False) else ''}>⚠️ On - also send trades that risk MORE than my risk %</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Some setups have a stop so wide that even the smallest lot (0.01) risks more than your risk % - common on gold, indices and crypto with a small account. Off: those trades are skipped (you get one short notice a day). On: they are sent with a clear HIGH RISK warning showing the real % you would risk, and you decide whether to take them.</div></div>
-<div class='card'><div class='card-title'>Correlated trades</div><select name='one_per_group' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('one_per_group',True) else ''}>🛡️ One at a time - SPX500, US30 and NAS100 count as one trade (recommended)</option><option value='no' {'selected' if not s.get('one_per_group',True) else ''}>⚪ Allow several index trades together</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>The US indices move almost together, so three open index trades are really one bet three times as big. In the backtest, one-at-a-time cut the worst drawdown from 13% to 5% for only 5% less profit.</div></div>
-<div class='card'><div class='card-title'>Smart position sizing</div><select name='smart_sizing' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('smart_sizing',False) else ''}>📐 On - gold risks 1.5x your setting (max 3%), BTCUSD half</option><option value='no' {'selected' if not s.get('smart_sizing',False) else ''}>⚪ Off - the same risk % on every pair</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Gold made about 0.78R per trade in testing against 0.06-0.25R for the other pairs, so it earns a bigger share of your risk. In the backtest this gave +79% instead of +61% with a similar worst drawdown (6.7% vs 7.3%). Only applies if your risk setting is 2% or lower.</div></div>
-<div class='card'><div class='card-title'>Fast 1:1 trades</div><select name='fast_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚡ On - also send quick 1:1 trades</option><option value='no' {'selected' if not s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚪ Off - only trades that reach my reward ratio</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>Some good setups have too little room for your reward ratio (for example 1:3). With this on, they are still sent with a 1R target instead of being skipped. They are marked FAST 1:1 in the message. Testing found only about 1 such setup a month, so it changes little either way.</div></div>
-<div class='card'><div class='card-title'>Market-shift alert - close before a reversal</div><select name='shift_guard' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('shift_guard',True) else ''}>🛡️ On - warn me to close when the market turns</option><option value='no' {'selected' if not s.get('shift_guard',True) else ''}>⚪ Off - I only close at TP/SL</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>When a trade you TOOK has run about 70% of the way to the target and then price turns (for example on news) and gives back almost all of that profit, the bot tells you to close it now. Example: a 3R target, price reaches +2.5R, then falls back near your entry - you get a CLOSE NOW message and the journal records the trade closed at that price. In testing it raised the win rate (41% to 47%) with the same total profit, but cuts a few trades that would have recovered to the target.</div></div>
-<div class='card'><div class='card-title'>Smooth mode - protect your profits</div><select name='smooth_mode' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('smooth_mode',False) else ''}>⚪ Off - I manage my own stop</option><option value='yes' {'selected' if s.get('smooth_mode',False) else ''}>🔒 On - tell me when to move my stop</option></select><div style='font-size:11px;color:#94a3b8;margin-top:8px;line-height:1.4'>When ON, the bot messages you while a trade you TOOK is running: at +1R it tells you to move your stop to breakeven, and when price is about 80% of the way to the target it tells you to lock in profit (for a 3R target: at +2.4R move your stop to +1.2R, so a normal pullback does not shake you out). More trades finish at breakeven or a small win instead of a full loss, at the cost of sometimes giving back part of a big winner. Follow the messages for the results shown in your journal to be accurate. <a href='/pair-learning' style='color:#3b82f6'>See what the bot has learned about each pair</a>.</div></div>
-<div class='card' style='margin-top:12px'><div class='card-title'>Watchlist - choose up to {MAX_SYMBOLS_PER_USER} of {len(ALL_SYMBOLS)} symbols - <span id='symcount' style='color:#10b981'></span></div><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:6px;max-height:380px;overflow-y:auto;margin-top:10px;padding-right:4px'>{symbols_html}</div></div>
+<div class='card'><div class='card-title'>Trades bigger than my risk</div><select name='allow_over_risk' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('allow_over_risk',False) else ''}>🛡️ Off - only send trades within my risk % (recommended)</option><option value='yes' {'selected' if s.get('allow_over_risk',False) else ''}>⚠️ On - also send trades that risk MORE than my risk %</option></select></div>
+<div class='card'><div class='card-title'>Correlated trades</div><select name='one_per_group' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('one_per_group',True) else ''}>🛡️ One at a time - SPX500, US30 and NAS100 count as one trade (recommended)</option><option value='no' {'selected' if not s.get('one_per_group',True) else ''}>⚪ Allow several index trades together</option></select></div>
+<div class='card'><div class='card-title'>Smart position sizing</div><select name='smart_sizing' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('smart_sizing',False) else ''}>📐 On - gold risks 1.5x your setting (max 3%), BTCUSD half</option><option value='no' {'selected' if not s.get('smart_sizing',False) else ''}>⚪ Off - the same risk % on every pair</option></select></div>
+<div class='card'><div class='card-title'>Fast 1:1 trades</div><select name='fast_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚡ On - also send quick 1:1 trades</option><option value='no' {'selected' if not s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚪ Off - only trades that reach my reward ratio</option></select></div>
+<div class='card'><div class='card-title'>Market-shift alert - close before a reversal</div><select name='shift_guard' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('shift_guard',True) else ''}>🛡️ On - warn me to close when the market turns</option><option value='no' {'selected' if not s.get('shift_guard',True) else ''}>⚪ Off - I only close at TP/SL</option></select></div>
+<div class='card'><div class='card-title'>Smooth mode - protect your profits</div><select name='smooth_mode' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('smooth_mode',False) else ''}>⚪ Off - I manage my own stop</option><option value='yes' {'selected' if s.get('smooth_mode',False) else ''}>🔒 On - tell me when to move my stop</option></select></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>Watchlist (up to {MAX_SYMBOLS_PER_USER}) - <span id='symcount' style='color:#10b981'></span></div><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:6px;max-height:380px;overflow-y:auto;margin-top:10px;padding-right:4px'>{symbols_html}</div></div>
 {sym_js}
 <button type='submit' class='btn-primary' style='margin-top:16px'>Save Settings - {mode.upper()} Mode</button>
 </form></div>"""
@@ -1378,18 +1368,16 @@ def lean_card_html(lean, call, agg):
 <div style='font-size:11px;font-weight:800;color:#fbbf24'>📊 NEWS LEAN — experimental guess, not a signal</div>
 <div style='font-size:11px;color:#cbd5e1;margin-top:4px;line-height:1.5'>{lean['agree']} of {lean['total']} {_esc(lean['currency'])} releases point to <b>{_esc(lean['view'])}</b> (e.g. {_esc(ex['name'])}: forecast {_esc(ex['forecast'])} vs previous {_esc(ex['previous'])}).</div>
 <div style='font-size:12px;margin-top:6px'>{('<span style="color:#ef4444;font-weight:700">SELL</span> ' + ', '.join(sells[:8])) if sells else ''}{' · ' if sells and buys else ''}{('<span style="color:#10b981;font-weight:700">BUY</span> ' + ', '.join(buys[:8])) if buys else ''}</div>
-<div style='font-size:10px;color:#64748b;margin-top:6px;line-height:1.5'>{_esc(nc.track_record_text(agg, lean.get('group')))}. If the actual number misses forecast, this likely flips.</div>
+<div style='font-size:10px;color:#64748b;margin-top:6px;line-height:1.5'>{_esc(nc.track_record_text(agg, lean.get('group')))}</div>
 {outcome}
 </div>"""
 
 def scorecard_html(agg):
     o = agg["overall"]
     if not o["decided"]:
-        body = (f"<div style='font-size:11px;color:#94a3b8;margin-top:6px;line-height:1.5'>No releases scored yet ({agg['pending']} logged, waiting for the result). "
-                "Each High-impact release with a forecast-vs-previous lean is logged ~30 min before it happens and scored against the real price move 5/15/60 minutes after. "
-                "The hit rate appears here, so you can judge whether the lean has any edge before trusting it.</div>")
+        return ""
     else:
-        warn = f"<div style='font-size:10px;color:#f59e0b;margin-top:4px'>Only {o['decided']} releases scored — fewer than {nc.MIN_TRUSTED_SAMPLE} is too few to trust.</div>" if o["decided"] < nc.MIN_TRUSTED_SAMPLE else ""
+        warn = f"<div style='font-size:10px;color:#f59e0b;margin-top:4px'>Only {o['decided']} releases scored so far.</div>" if o["decided"] < nc.MIN_TRUSTED_SAMPLE else ""
         rows = "".join(f"<tr><td>{_esc(g)}</td><td>{t['hits']}/{t['decided']}</td><td>{t['hit_rate']:.0f}%</td></tr>" for g, t in agg["by_group"].items() if t["decided"])
         recent = "".join(f"<div style='font-size:10px;color:#94a3b8'>{_esc(r['time'][5:16].replace('T',' '))} UTC · {_esc(r['currency'])} {_esc(r['group'])} · {_esc(r['symbol'])} {r['dir']} {('%+.2f%%' % r['move15']) if r['move15'] is not None else ''} {({'hit':'✅','miss':'❌','flat':'➖'}).get(r['res15'],'')}</div>" for r in agg["recent"][:5])
         body = (f"<div style='font-size:20px;font-weight:900;margin-top:6px'>{o['hits']}/{o['decided']} <span style='font-size:13px;color:#94a3b8'>({o['hit_rate']:.0f}% hit, price +15 min after release)</span></div>{warn}"
@@ -1456,7 +1444,7 @@ def dashboard_scan():
                 rows+=f"<tr><td>{s}</td><td colspan=4 style='color:#ef4444;font-size:10px'>{err_msg[:50]}</td></tr>"
     mode_badge = "🎯 REGULAR MODE"
     content=f"""<div style='max-width:1600px;margin:0 auto;padding:14px'>
-<div class='table-card'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px'><div><h2 style='font-size:16px;font-weight:800;margin:0'>Market Scan - {mode_badge} - Unified Strategy</h2><p style='font-size:11px;color:#64748b;margin:4px 0 0'>One strategy combining all methods as one score. Threshold: {REGULAR_MIN_SCORE}+ for both modes. 7=strong, 8+=A+. Your tracked: {my_tracked_count}/{MAX_TRACKED}</p></div><a href='/clear-tracked' style='background:#1e293b;border:1px solid #334155;color:white;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:11px'>Clear Tracked</a></div>
+<div class='table-card'><div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px'><div><h2 style='font-size:16px;font-weight:800;margin:0'>Market Scan</h2></div><a href='/clear-tracked' style='background:#1e293b;border:1px solid #334155;color:white;padding:6px 12px;border-radius:8px;text-decoration:none;font-size:11px'>Clear Tracked</a></div>
 <table><tr><th>Symbol</th><th>Score</th><th>Bias</th><th>Signal</th><th>Action</th></tr>{rows}</table></div></div>"""
     return pro_layout(content,"All Signals", is_admin=is_admin)
 
@@ -1610,9 +1598,6 @@ def news_page():
 
     content = f"""<div style='max-width:900px;margin:0 auto;padding:14px'>
 <h1 style='font-size:20px;font-weight:900;margin:0 0 4px'>🗓️ Economic Calendar</h1>
-<p style='color:#64748b;font-size:12px;margin:0 0 10px'>Every scheduled event, next 7 days, in UTC and SAST. High-impact releases that publish a forecast and previous reading also get a <b>news lean</b> —
-an experimental guess at which way the currency may move, logged and scored against real prices (see the scorecard). It is not a signal: the actual number vs forecast is what really moves price.
-{'Auto-flagging is ON: with Avoid News enabled in Settings, tracked trades on correlated symbols get flagged and you get alerted ahead of these.' if not user_settings.get('trade_news', True) else 'Avoid News is currently OFF in your settings, so these events will not block signals or flag trades for you.'}</p>
 {scorecard_html(agg)}
 <div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px'>{filter_btn("All")}{filter_btn("Low+")}{filter_btn("Medium+")}{filter_btn("High")}</div>
 {feed_banner}
@@ -1683,14 +1668,13 @@ def journal_page():
     rows="".join([f"<tr><td>{j.get('time')}</td><td style='font-weight:700'>{j.get('symbol')}</td><td><span class='pill {('pill-win' if 'WIN' in j.get('result','') else 'pill-loss' if 'LOSS' in j.get('result','') else 'pill-took')}'>{j.get('status')}</span></td><td>{j.get('result')}</td><td style='font-weight:700'>{get_currency_symbol(j.get('currency') or 'ZAR')}{j.get('pnl',0)}</td><td style='color:#64748b'>{j.get('date','')}</td></tr>" for j in reversed(filtered[-200:])])
     def get_style(p): return "background:#10b981;color:white;border:1px solid #10b981" if period==p else "background:#151e32;border:1px solid #1e293b;color:#94a3b8"
     content=f"""<div style='max-width:1400px;margin:0 auto;padding:14px'>
-<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px'><h1 style='font-size:20px;font-weight:900;margin:0'>Journal - Unified Scores {MIN_SCORE}+ Send</h1><a href='/export-journal' class='btn-secondary' style='margin:0;display:inline-block'>Export CSV</a></div>
+<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px'><h1 style='font-size:20px;font-weight:900;margin:0'>Journal</h1><a href='/export-journal' class='btn-secondary' style='margin:0;display:inline-block'>Export CSV</a></div>
 <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:14px 0'>
 <div class='card'><div class='card-title'>Today</div><div class='card-value' style='font-size:18px;color:{"#10b981" if stats['daily']>=0 else "#ef4444"}'>{curr_sym}{stats['daily']:.2f}</div></div>
 <div class='card'><div class='card-title'>This Week</div><div class='card-value' style='font-size:18px'>{curr_sym}{stats['weekly']:.2f}</div></div>
 <div class='card'><div class='card-title'>This Month</div><div class='card-value' style='font-size:18px'>{curr_sym}{stats['monthly']:.2f}</div></div>
 <div class='card'><div class='card-title'>Total PnL</div><div class='card-value' style='font-size:18px;color:{"#10b981" if stats['total_pnl']>=0 else "#ef4444"}'>{curr_sym}{stats['total_pnl']:.2f}</div></div>
 </div>
-{pnl_note(journal, user_set.get("currency","ZAR"))}
 <div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px'>
 <a href='/journal?period=all' style='padding:7px 14px;border-radius:20px;text-decoration:none;font-size:11px;font-weight:600;{get_style("all")}'>All</a>
 <a href='/journal?period=today' style='padding:7px 14px;border-radius:20px;text-decoration:none;font-size:11px;font-weight:600;{get_style("today")}'>Today</a>
@@ -1709,18 +1693,18 @@ def referral_page():
     ref_count=get_ref_count_and_auto_upgrade(email); auth=load_json(AUTH_FILE, dict)
     paid_set=paid_referee_emails(); pend_set={r.get("user") for r in load_json(USERS_FILE, dict).values() if isinstance(r, dict) and r.get("status")=="pending"}
     my_refs=[{"email":e,"plan":("Paid ✅ counted" if e in paid_set else ("Payment pending approval" if e in pend_set else "Not paid yet")),"date":auth[e].get("created","")[:10]} for e in referees_of(my_code, email, auth)]
-    ref_rows="".join([f"<tr><td style='font-weight:600'>{r['email'][:24]}</td><td><span class='pill { 'pill-win' if r['plan'].startswith('Paid') else 'pill-loss'}'>{r['plan'][:20]}</span></td><td style='color:#64748b'>{r['date']}</td></tr>" for r in my_refs[-20:]]) or "<tr><td colspan=3 style='text-align:center;color:#64748b;padding:16px'>No referrals yet. Share your link below.</td></tr>"
+    ref_rows="".join([f"<tr><td style='font-weight:600'>{r['email'][:24]}</td><td><span class='pill { 'pill-win' if r['plan'].startswith('Paid') else 'pill-loss'}'>{r['plan'][:20]}</span></td><td style='color:#64748b'>{r['date']}</td></tr>" for r in my_refs[-20:]]) or "<tr><td colspan=3 style='text-align:center;color:#64748b;padding:16px'>No referrals yet.</td></tr>"
     progress_pct = min(ref_count*10,100)
     content=f"""<div style='max-width:900px;margin:0 auto;padding:14px'>
 <h1 style='font-size:22px;font-weight:900;margin:0'>Referral Program</h1><p style='color:#64748b;font-size:13px;margin:6px 0 16px'>Invite 10 friends who buy a plan → Get Lifetime FREE worth R5000</p>
 <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px'>
-<div class='card' style='border:1px solid #10b98133'><div class='card-title'>Your Referral Code</div><div class='card-value' style='color:#10b981;letter-spacing:1px'>{my_code}</div><div class='card-sub'>Share this code - friends enter it at registration</div>
+<div class='card' style='border:1px solid #10b98133'><div class='card-title'>Your Referral Code</div><div class='card-value' style='color:#10b981;letter-spacing:1px'>{my_code}</div>
 <div style='background:#0b1220;border-radius:10px;padding:12px;margin-top:12px'><div style='font-size:11px;color:#94a3b8;margin-bottom:6px'>Your Referral Link (click copy):</div><div style='background:#050a14;padding:10px;border-radius:8px;font-size:11px;word-break:break-all;border:1px solid #1e293b'>https://agent-35-trading-bot.onrender.com/register?ref={my_code}</div>
 <button onclick="navigator.clipboard.writeText('https://agent-35-trading-bot.onrender.com/register?ref={my_code}');alert('Copied!')" style='background:#10b981;color:white;border:none;padding:8px 14px;border-radius:8px;font-weight:700;margin-top:8px;width:100%;cursor:pointer'>Copy Link</button></div></div>
 <div class='card'><div class='card-title'>Progress to Free Lifetime</div><div class='card-value'>{ref_count} / 10 Referrals</div>
 <div style='background:#0b1220;border-radius:10px;height:10px;margin-top:12px;overflow:hidden'><div style='background:linear-gradient(90deg,#10b981,#059669);height:100%;width:{progress_pct}%;border-radius:10px;transition:width 0.5s'></div></div>
-<div class='card-sub' style='margin-top:8px'>{'🎉 You unlocked FREE Lifetime! Contact admin for activation.' if ref_count>=10 else f'Need {10-ref_count} more paid referrals to unlock Lifetime worth R5000'}</div>
-<div style='margin-top:12px;display:flex;gap:6px;flex-wrap:wrap'><span class='pro-badge'>R500 = 1 Year</span><span class='pro-badge'>R5000 = Lifetime</span><span class='pro-badge'>10 Refs = Free Lifetime</span></div></div>
+<div class='card-sub' style='margin-top:8px'>{'🎉 You unlocked FREE Lifetime! Contact admin for activation.' if ref_count>=10 else f'{10-ref_count} more paid referrals to go'}</div>
+</div>
 </div>
 <div class='table-card' style='margin-top:12px'><h3 style='margin:0 0 12px;font-size:14px;font-weight:800'>Your Referrals ({len(my_refs)})</h3><table><tr><th>Email</th><th>Payment</th><th>Joined</th></tr>{ref_rows}</table></div>
 </div>"""
@@ -1731,65 +1715,37 @@ def plans_page():
     is_admin=session.get("user")=="admin@agent35.com"; email=session.get("user","")
     user_set=get_user_settings(email or "admin@agent35.com"); curr_sym=get_currency_symbol(user_set.get("currency","ZAR"))
     content=f"""<div style='max-width:1000px;margin:0 auto;padding:14px'>
-<h1 style='font-size:22px;font-weight:900;margin:0'>Choose Your Plan</h1><p style='color:#64748b;font-size:13px;margin:6px 0 18px'>One unified strategy - 2 modes - Score {MIN_SCORE}+ sends - 55 symbols - 6 max tracked</p>
+<h1 style='font-size:22px;font-weight:900;margin:0'>Choose Your Plan</h1><div style='height:14px'></div>
 <div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px'>
-<div class='card' style='border:1px solid #1e293b'><div style='display:flex;justify-content:space-between;align-items:center'><h3 style='margin:0;font-size:16px'>Yearly</h3><span class='pill pill-took'>Most Popular</span></div><div class='card-value' style='margin:12px 0'>{curr_sym}500 <span style='font-size:13px;color:#64748b;font-weight:500'>/ year</span></div><div style='font-size:12px;color:#94a3b8;line-height:1.6'>
-✅ All 55 symbols (Forex, Gold, Oil, Indices, Crypto)<br>
-✅ 2 Modes: Regular + Scalp unified<br>
-✅ Telegram signals 24/7<br>
-✅ Score {MIN_SCORE}+ sends - you choose {MIN_SCORE}-10<br>
-✅ Journal + Export<br>
-✅ Up to 6 tracked trades<br>
-✅ Cloud backup<br>
-✅ Built-in risk limits (1% recommended, 25% max)<br>
+<div class='card' style='border:1px solid #1e293b'><div style='display:flex;justify-content:space-between;align-items:center'><h3 style='margin:0;font-size:16px'>Yearly</h3><span class='pill pill-took'>Most Popular</span></div><div class='card-value' style='margin:12px 0'>R500 <span style='font-size:13px;color:#64748b;font-weight:500'>/ year</span></div><div style='font-size:12px;color:#94a3b8;line-height:1.6'>
+✅ Agent 35 and Agent 45 signals on Telegram<br>
+✅ All pairs: forex, gold, oil, indices, crypto<br>
+✅ Journal and export<br>
 </div><a href='/pay?plan=yearly' style='display:block;background:#10b981;color:white;text-align:center;padding:12px;border-radius:12px;text-decoration:none;font-weight:800;margin-top:16px'>Choose Yearly</a></div>
-<div class='card' style='border:1px solid #f59e0b44; background:linear-gradient(135deg,#1a1508 0%,#151e32 100%)'><div style='display:flex;justify-content:space-between;align-items:center'><h3 style='margin:0;font-size:16px'>Lifetime</h3><span style='background:#f59e0b;color:white;padding:4px 10px;border-radius:20px;font-size:10px;font-weight:800'>BEST VALUE</span></div><div class='card-value' style='margin:12px 0;color:#fbbf24'>{curr_sym}5000 <span style='font-size:13px;color:#94a3b8;font-weight:500'>once</span></div><div style='font-size:12px;color:#94a3b8;line-height:1.6'>
-🔥 Everything in Yearly PLUS<br>
+<div class='card' style='border:1px solid #f59e0b44; background:linear-gradient(135deg,#1a1508 0%,#151e32 100%)'><div style='display:flex;justify-content:space-between;align-items:center'><h3 style='margin:0;font-size:16px'>Lifetime</h3><span style='background:#f59e0b;color:white;padding:4px 10px;border-radius:20px;font-size:10px;font-weight:800'>BEST VALUE</span></div><div class='card-value' style='margin:12px 0;color:#fbbf24'>R5000 <span style='font-size:13px;color:#94a3b8;font-weight:500'>once</span></div><div style='font-size:12px;color:#94a3b8;line-height:1.6'>
+✅ Everything in Yearly<br>
 ✅ Lifetime updates<br>
 ✅ Priority support<br>
-✅ All future features<br>
-✅ Never pay again<br>
-✅ Free if you refer 10 friends<br>
-✅ Worth {curr_sym}5000 - save forever<br>
 </div><a href='/pay?plan=lifetime' style='display:block;background:linear-gradient(135deg,#f59e0b,#d97706);color:white;text-align:center;padding:12px;border-radius:12px;text-decoration:none;font-weight:800;margin-top:16px'>Choose Lifetime</a></div>
 </div>
-<div class='card' style='margin-top:14px'><h3 style='margin:0 0 8px;font-size:14px'>How to Pay - Capitec Business</h3><div style='background:#0b1220;padding:14px;border-radius:10px;border:1px solid #1e293b'><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;font-size:12px'><div><div style='color:#64748b;font-size:10px'>BANK</div><div style='font-weight:700'>Capitec Business</div></div><div><div style='color:#64748b;font-size:10px'>ACCOUNT NUMBER</div><div style='font-weight:700;font-family:monospace'>2586572676</div></div><div><div style='color:#64748b;font-size:10px'>REFERENCE</div><div style='font-weight:700'>A35-{'XXXX' if not email else email[:4].upper()}</div></div><div><div style='color:#64748b;font-size:10px'>AMOUNT</div><div style='font-weight:700;color:#10b981'>{curr_sym}500 Yearly or {curr_sym}5000 Lifetime</div></div></div><div style='margin-top:12px;font-size:11px;color:#94a3b8'>After payment, upload proof via Telegram or email. Admin approves within 1 hour.</div></div></div>
+<div class='card' style='margin-top:14px'><h3 style='margin:0 0 8px;font-size:14px'>How to Pay - Capitec Business</h3><div style='background:#0b1220;padding:14px;border-radius:10px;border:1px solid #1e293b'><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;font-size:12px'><div><div style='color:#64748b;font-size:10px'>BANK</div><div style='font-weight:700'>Capitec Business</div></div><div><div style='color:#64748b;font-size:10px'>ACCOUNT NUMBER</div><div style='font-weight:700;font-family:monospace'>2586572676</div></div><div><div style='color:#64748b;font-size:10px'>REFERENCE</div><div style='font-weight:700'>A35-{'XXXX' if not email else email[:4].upper()}</div></div><div><div style='color:#64748b;font-size:10px'>AMOUNT</div><div style='font-weight:700;color:#10b981'>R500 Yearly or R5000 Lifetime</div></div></div></div></div>
 </div>"""
     return pro_layout(content,"Plans", is_admin=is_admin)
 
 @app.route("/guide")
 def guide_page():
     is_admin=session.get("user")=="admin@agent35.com"
+    def card(title, body): return f"<div class='card'><h3 style='margin:0 0 8px;font-size:14px'>{title}</h3><div style='font-size:12px;color:#cbd5e1;line-height:1.7'>{body}</div></div>"
     content=f"""<div style='max-width:900px;margin:0 auto;padding:14px'>
-<h1 style='font-size:22px;font-weight:900;margin:0'>User Guide - Unified Strategy</h1><p style='color:#64748b;font-size:13px;margin:6px 0 18px'>One strategy combining all methods as one score. 2 modes only. Score {MIN_SCORE}+ sends.</p>
+<h1 style='font-size:22px;font-weight:900;margin:0 0 16px'>User Guide</h1>
 <div style='display:grid;gap:12px'>
-<div class='card'><h3 style='margin:0 0 8px;font-size:14px'>🚀 Quick Start (2 min)</h3><div style='font-size:12px;color:#cbd5e1;line-height:1.7'>
-1. <b>Settings</b> → Account Size (R142), Lot (0.01), Risk 1%, RR 1:2.5<br>
-2. Pick Currency: ZAR R, USD $, EUR €, GBP £<br>
-3. Choose Mode: 🎯 REGULAR for beginners (swing), ⚡ SCALP for fast<br>
-4. Select 8-12 symbols max (Gold + majors)<br>
-5. <b>Link Telegram</b> → /start bot → Paste Chat ID<br>
-6. <b>Scan Now</b> → Send if Score {MIN_SCORE}+ → Take trade
-</div></div>
-<div class='card'><h3 style='margin:0 0 8px;font-size:14px'>🎯 One Strategy Explained - 10 Combined</h3><div style='font-size:12px;color:#cbd5e1;line-height:1.7'>
-<b>Ten independent strategies vote BULLISH / BEARISH / nothing on every scan:</b><br>
-AMD, SMC, ICT, Wyckoff, Supply&amp;Demand, Volume Profile, Breakout+Retest, Trend Following, Mean Reversion, Liquidity Sweep.<br><br>
-The score is simply how many of the ten agree on the same direction (0-10) — not an additive points formula. A signal only fires when {MIN_SCORE}+ strategies line up AND no more than {eng.DEFAULT_WEIGHTS.get('max_opposing')} vote the other way AND price is on the correct side (discount for buys, premium for sells) of the current dealing range — that zone check is a hard veto, not a bonus.<br><br>
-Worth knowing: several of the ten can fire off the exact same underlying event (e.g. a stop-hunt sweep can earn AMD, SMC, Wyckoff and Liquidity Sweep votes at once), so a high score means several *models* agree, not necessarily several *independent* pieces of evidence.<br><br>
-You choose which to take based on score:<br>
-<span style='background:#ef444422;color:#ef4444;padding:2px 8px;border-radius:20px;font-size:10px'>{MIN_SCORE}/10 ⚡ Takeable - minimum sent</span><br>
-<span style='background:#f59e0b22;color:#f59e0b;padding:2px 8px;border-radius:20px;font-size:10px'>6/10 👍 Good - solid confluence</span><br>
-<span style='background:#10b98122;color:#10b981;padding:2px 8px;border-radius:20px;font-size:10px'>7/10 ✅ Strong - high probability</span><br>
-<span style='background:#10b981;color:white;padding:2px 8px;border-radius:20px;font-size:10px'>8-10/10 🔥 A+ - best of day</span>
-</div></div>
-<div class='card'><h3 style='margin:0 0 8px;font-size:14px'>⏰ Sessions - Live Indicator Top Bar</h3><div style='font-size:12px;color:#cbd5e1;line-height:1.7'>
-<span style='background:#10b981;padding:2px 8px;border-radius:20px;font-size:10px;color:white'>● Asia</span> 02:00-11:00 SAST → JPY pairs<br>
-<span style='background:#10b981;padding:2px 8px;border-radius:20px;font-size:10px;color:white'>● London</span> 10:00-19:00 SAST → EUR/GBP/XAU best<br>
-<span style='background:#10b981;padding:2px 8px;border-radius:20px;font-size:10px;color:white'>● New York</span> 15:00-00:00 SAST → US30/NAS100/BTC best<br>
-Overlap 15:00-19:00 SAST = best volatility<br>
-Weekend: Forex/Gold/Indices closed Sat, Crypto 24/7 trades
-</div></div>
-<div class='card'><h3 style='margin:0 0 8px;font-size:14px'>🔒 6 Max Tracked</h3><div style='font-size:12px;color:#cbd5e1;line-height:1.7'>Max 6 active tracked at once to stop overtrading. Clear via Dashboard or auto-clear 24h. 55 symbols: 26 Forex, 2 Metals, 2 Oil, 10 Indices, 13 Crypto.</div></div>
+{card("🚀 Quick start", "1. <b>Link Telegram</b>: open the link page, press Start in the bot and paste your Chat ID.<br>2. <b>Settings</b>: account size, currency, risk 1%, reward 1:2.<br>3. <b>Watchlist</b>: XAUUSD, SPX500, NAS100, EURUSD, BTCUSD, US30.<br>4. <b>Agent 45</b> (top menu): switch it on, pick XAUUSD, risk 0.5% to 1%.<br>5. When a signal arrives, place the trade with the exact stop loss and take profit, then press <b>TOOK ENTRY</b>.")}
+{card("🎯 Agent 35 and ⚡ Agent 45", "<b>Agent 35</b>: Smart Money signals from the Daily, 1H, 15m and 5m charts. Trades last hours to days. Target 1:2. You have 3 hours to act. Each signal has a score out of 10: higher is stronger.<br><b>Agent 45</b>: fast gold scalps from the 1-minute chart. Trades last minutes to an hour. Target 3R. You have 3 minutes to act.")}
+{card("💰 Best settings for maximum profit", "<b>Agent 35</b>: risk 1%, reward 1:2, Pullback trades on, Smooth mode off, sessions London and New York, take every signal, leave Pair learning on.<br><b>Agent 45</b>: XAUUSD only, risk 0.5% to 1%, Smooth mode off, act within 3 minutes.<br>Keep total open risk under about 5% across both agents.")}
+{card("📈 Most profitable pairs (backtests)", "<b>Agent 35</b>: XAUUSD (+27R, plus about +14R from pullbacks), SPX500 (+10R), NAS100 (+9R), EURUSD (+8R), BTCUSD (+5R), US30 (+3R). Leave off USDZAR, USDCAD, EURGBP, USDCHF, USDJPY and ETHUSD.<br><b>Agent 45</b>: XAUUSD (81 trades, +11R). Other pairs rarely signal because the spread is too large for a scalp.<br>R means one unit of risk. Backtests are not live results.")}
+{card("⏰ Sessions", "<span style='background:#10b981;padding:2px 8px;border-radius:20px;font-size:10px;color:white'>Asia</span> 02:00-11:00 SAST<br><span style='background:#10b981;padding:2px 8px;border-radius:20px;font-size:10px;color:white'>London</span> 10:00-19:00 SAST<br><span style='background:#10b981;padding:2px 8px;border-radius:20px;font-size:10px;color:white'>New York</span> 15:00-00:00 SAST<br>Overlap 15:00-19:00 SAST is the most active. Forex, gold and indices are closed at the weekend. Crypto trades 24/7.")}
+{card("🔘 Buttons and alerts", "<b>TOOK ENTRY</b> starts tracking your trade. <b>SKIP</b> ignores it.<br><b>I've closed this trade</b> tells the bot you closed it yourself.<br><b>I moved my stop</b> or <b>I kept my original stop</b> answers a move-to-breakeven alert (Smooth mode).<br><b>News warning</b>: about 30 minutes before high-impact news, you get a warning for each open trade. It is advisable to close in profit before the news. If you stay in, it is at your own risk.")}
+{card("🛡️ Risk", "Risk 1% per trade or less. Always set the stop loss and take profit. Never move the stop further away. Press SKIP if the signal is old or price has already moved a long way. Judge results over 50 to 100 trades.")}
 </div>
 </div>"""
     return pro_layout(content,"Guide", is_admin=is_admin)
@@ -2488,17 +2444,16 @@ def pay_page():
     curr_sym=get_currency_symbol(get_user_settings(email or "admin@agent35.com").get("currency","ZAR"))
     price = "500" if plan=="yearly" else "5000"
     content=f"""<div style='max-width:600px;margin:0 auto;padding:14px'>
-<div class='card'><h2 style='font-size:18px;margin:0'>Pay for {plan.title()} - {curr_sym}{price}</h2>
+<div class='card'><h2 style='font-size:18px;margin:0'>Pay for {plan.title()} - R{price}</h2>
 <div style='background:#0b1220;padding:14px;border-radius:12px;margin:14px 0;border:1px solid #1e293b'>
 <div style='display:grid;gap:10px;font-size:13px'>
 <div><span style='color:#64748b;font-size:10px'>BANK</span><div style='font-weight:700'>Capitec Business</div></div>
 <div><span style='color:#64748b;font-size:10px'>ACCOUNT</span><div style='font-weight:700;font-family:monospace;font-size:14px'>2586572676</div></div>
 <div><span style='color:#64748b;font-size:10px'>REFERENCE</span><div style='font-weight:700'>A35-{email[:4].upper() if email else 'XXXX'}</div></div>
-<div><span style='color:#64748b;font-size:10px'>AMOUNT</span><div style='font-weight:800;color:#10b981;font-size:16px'>{curr_sym}{price}</div></div>
+<div><span style='color:#64748b;font-size:10px'>AMOUNT</span><div style='font-weight:800;color:#10b981;font-size:16px'>R{price}</div></div>
 </div>
 </div>
 <form action='/pay/submit' method='post' style='margin-top:14px'><input type='hidden' name='plan' value='{plan}'><input type='hidden' name='price' value='{price}'><input name='ref' placeholder='Payment Reference (e.g. A35-JOHN)' required style='width:100%;padding:12px;border-radius:10px;border:1px solid #1e293b;background:#0b1220;color:white;margin-bottom:8px'><button type='submit' style='background:#10b981;color:white;padding:12px;width:100%;border:none;border-radius:10px;font-weight:800'>I Have Paid - Submit Proof</button></form>
-<div style='font-size:11px;color:#64748b;margin-top:12px;text-align:center'>Admin approves within 1 hour after verification</div>
 </div>
 </div>"""
     return pro_layout(content,"Plans", is_admin=is_admin)
@@ -2511,6 +2466,54 @@ def pay_submit():
     users[ref_id]={"user":email,"plan":request.form.get("plan","yearly"),"price":request.form.get("price","500"),"ref":request.form.get("ref",""),"status":"pending","created":datetime.now().isoformat()}
     save_json(USERS_FILE, users)
     return pro_layout(f"<div style='max-width:600px;margin:60px auto;text-align:center'><div class='card'><h2 style='color:#10b981'>Payment Submitted ✅</h2><p style='color:#94a3b8;font-size:13px'>Ref: {ref_id}<br>Admin will approve within 1 hour.</p><a href='/dashboard' style='background:#10b981;color:white;padding:10px 18px;border-radius:10px;text-decoration:none;font-weight:700;display:inline-block;margin-top:12px'>Back to Dashboard</a></div></div>","Plans", is_admin=email=="admin@agent35.com")
+
+def open_trade_news_text(sym, side, mins, cur, label, event_time, lean_dir, in_profit):
+    """Pre-news warning for ONE open trade. side is 'BUY'/'SELL'; lean_dir is our news lean for this pair ('BUY'/'SELL'/None)."""
+    when = (event_time + timedelta(hours=2)).strftime("%H:%M")
+    lines = [f"⚠️ NEWS IN {int(mins)} MIN - your {sym} {side} is still open", f"{cur} {label} at {when} SAST."]
+    if lean_dir and lean_dir != side:
+        lines += ["", f"Our news lean points {lean_dir} on {sym}, against your trade, so it may reverse."]
+    lines += ["", "Prices can spike and spreads widen when the news hits. It is advisable to close the trade " + ("now, while it is in profit." if in_profit else "before the news, ideally while it is not in loss."),
+              "If you stay in, you do so at your own risk."]
+    return "\n".join(lines)
+
+def send_open_trade_news_warnings(clusters_in_window, warned):
+    """Once per open trade per release: warn users who hold an open trade (Agent 35 tracked, or an Agent 45 scalp) on a pair this news touches."""
+    sent = []
+    bot = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not bot: return sent
+    tracked = load_json(TRACK_FILE, dict)
+    a45_open = []
+    try:
+        if a45 is not None: a45_open = a45.open_trades(_a45_ctx)
+    except Exception as e: print(f"[NEWS OPEN WARN] a45: {e}", file=sys.stderr)
+    for cl, mins in clusters_in_window:
+        cur = cl["currency"]; cid = f"{cur}_{cl['time'].strftime('%Y%m%d%H%M')}"
+        correlated = {x for x in ALL_SYMBOLS if cur in nc.currencies_for_symbol(x)}
+        lean = None
+        try: lean = nc.compute_cluster_lean(cl)
+        except Exception: pass
+        lean_syms = (lean or {}).get("symbols") or {}
+        names = [e["name"] for e in cl["events"]]; label = names[0] + (f" (+{len(names)-1} more)" if len(names) > 1 else "")
+        items = []
+        for sid, v in tracked.items():
+            if v.get("symbol") in correlated and v.get("chat_id"):
+                side = "BUY" if "BULLISH" in str(v.get("bias", "")).upper() else "SELL"
+                try: lp = float(v.get("last_px")); en = float(v.get("entry")); prof = (lp > en) if side == "BUY" else (lp < en)
+                except (TypeError, ValueError): prof = False
+                items.append((f"openwarn|{cid}|{sid}", v["chat_id"], v["symbol"], side, prof))
+        for o in a45_open:
+            if o["symbol"] in correlated:
+                side = "BUY" if o["side"] == 1 else "SELL"
+                try: prof = (float(o["px"]) > float(o["fill"])) if side == "BUY" else (float(o["px"]) < float(o["fill"]))
+                except (TypeError, ValueError): prof = False
+                items.append((f"openwarn|{cid}|a45|{o['sid']}|{o['email']}", o["chat_id"], o["symbol"], side, prof))
+        for key, chat_id, sym, side, prof in items:
+            if key in warned: continue
+            warned[key] = datetime.now().isoformat()
+            res = telegram_post("sendMessage", {"chat_id": chat_id, "text": open_trade_news_text(sym, side, mins, cur, label, cl["time"], lean_syms.get(sym), prof)})
+            if res.get("ok"): sent.append(key)
+    return sent
 
 @app.route("/cron/news-check")
 def cron_news_check():
@@ -2611,6 +2614,14 @@ def cron_news_check():
         if closed_this_event:
             save_json(TRACK_FILE, tracked)
 
+    # ---- open-trade warning: ~30 min before news, tell users who still hold a trade on an affected pair (runs every call, so trades opened inside the window are covered too) ----
+    open_warned = []
+    try:
+        win = [(c, (c["time"] - datetime.utcnow()).total_seconds() / 60.0) for c in nc.cluster_events(events)]
+        win = [(c, m) for c, m in win if 0 <= m <= ALERT_WINDOW_MIN]
+        if win: open_warned = send_open_trade_news_warnings(win, alerted)
+    except Exception as e: print(f"[NEWS OPEN WARN] {e}", file=sys.stderr)
+
     # ---- morning / evening digests ----
     digests = []
     sast_now = datetime.utcnow() + timedelta(hours=2)
@@ -2654,7 +2665,7 @@ def cron_news_check():
 
     save_json(NEWS_ALERTED_FILE, alerted)
     return jsonify({"checked": len(events), "newly_alerted": newly_alerted, "auto_flagged": flagged_total,
-                    "leans_logged": leans_logged, "digests": digests, "scored": scored, "after_action": aa_sent, "calendar": nc.status_summary()})
+                    "leans_logged": leans_logged, "digests": digests, "scored": scored, "after_action": aa_sent, "open_trade_warnings": len(open_warned), "calendar": nc.status_summary()})
 
 _HIT_TIME = {}   # id(entry) -> start time of the candle that touched SL/TP (so the journal can show when it really happened)
 _TRACK_CANDLES = {}   # symbol -> (fetched_at, candles, outputsize)
