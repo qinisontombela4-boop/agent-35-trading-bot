@@ -996,6 +996,27 @@ def send_reset_email(to_email, reset_link):
 _ANALYSIS_CACHE = {}
 _ANALYSIS_TTL_SECONDS = 240  # ~ one 5-minute candle
 
+def _market_open_now(sym):
+    """False on the weekend close (Fri 22:00 UTC - Sun 22:00 UTC) for everything except crypto, so closed markets never cost credits."""
+    if sym in ("BTCUSD","ETHUSD","SOLUSD","BNBUSD","XRPUSD","ADAUSD","DOGEUSD","DOTUSD","AVAXUSD","LINKUSD","MATICUSD","LTCUSD"): return True
+    d = datetime.utcnow(); wd = d.weekday(); h = d.hour + d.minute/60.0
+    return not (wd == 5 or (wd == 4 and h >= 22) or (wd == 6 and h < 22))
+
+def watched_symbols_summary():
+    """What the scans really cover: pairs picked by linked users (Agent 35) and by enabled Agent 45 users."""
+    a35 = {}
+    try:
+        for em in load_json(TG_FILE, dict):
+            for x in get_user_settings(em).get("symbols", [])[:MAX_SYMBOLS_PER_USER]: a35[x] = a35.get(x, 0) + 1
+    except Exception: pass
+    a45s = {}
+    try:
+        if a45 is not None:
+            for _e, _c, us in a45._recipients(_a45_ctx):
+                for x in us["symbols"]: a45s[x] = a45s.get(x, 0) + 1
+    except Exception: pass
+    return {"agent35": dict(sorted(a35.items(), key=lambda kv: -kv[1])), "agent45": dict(sorted(a45s.items(), key=lambda kv: -kv[1]))}
+
 def cached_analysis(symbol, user_settings):
     mode = user_settings.get("trading_mode", "regular")
     # The analysis result depends on the user's NEWS settings too (a user with
@@ -3192,6 +3213,7 @@ def cron_scan():
             if get_daily_signal_count(email) >= MAX_SIGNALS_PER_DAY:
                 skipped.append(f"{email} DAILY_LIMIT_REACHED"); break
             if user_tracked_count(email) >= MAX_TRACKED: break
+            if not _market_open_now(sym): continue           # weekend / closed market: no data credits spent
             if user_has_open_or_pending(email, sym): continue
             if symbol_in_cooldown(email, sym): skipped.append(f"{email}:{sym} COOLDOWN_AFTER_LOSS"); continue
             try:
@@ -3406,7 +3428,7 @@ def health():
     # to debug. Now reads the real live value straight from the engine's
     # own confluence config instead of a second, hand-maintained number.
     system = load_json(SYSTEM_FILE, dict)
-    return jsonify({"ok":True,"last_scan":system.get("last_scan"),"total_scans":system.get("total_scans",0),"calendar":nc.status_summary(),"cron_secret_set":bool(os.getenv("CRON_SECRET")),"telegram_token_set":bool(os.getenv("TELEGRAM_BOT_TOKEN")),"twelve_data_keys":len(eng.KEYS),"version":"V24 - per-user signal delivery & tracking","symbols":len(ALL_SYMBOLS),"tracked_total_all_users":len(tracked),"per_user_limit":MAX_TRACKED,"data_feed":td_status(),"last_scan_stats":system.get("last_scan_stats"),"last_track_check":system.get("last_track_check"),"min_score":eng.DEFAULT_WEIGHTS.get("min_score"),"max_opposing":eng.DEFAULT_WEIGHTS.get("max_opposing"),"modes":["regular"]})
+    return jsonify({"ok":True,"last_scan":system.get("last_scan"),"total_scans":system.get("total_scans",0),"calendar":nc.status_summary(),"cron_secret_set":bool(os.getenv("CRON_SECRET")),"telegram_token_set":bool(os.getenv("TELEGRAM_BOT_TOKEN")),"twelve_data_keys":len(eng.KEYS),"version":"V24 - per-user signal delivery & tracking","symbols_available":len(ALL_SYMBOLS),"symbols_watched":watched_symbols_summary(),"tracked_total_all_users":len(tracked),"per_user_limit":MAX_TRACKED,"data_feed":td_status(),"last_scan_stats":system.get("last_scan_stats"),"last_track_check":system.get("last_track_check"),"min_score":eng.DEFAULT_WEIGHTS.get("min_score"),"max_opposing":eng.DEFAULT_WEIGHTS.get("max_opposing"),"modes":["regular"]})
 
 @app.route("/debug-signal")
 def debug_signal():
