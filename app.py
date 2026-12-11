@@ -2970,12 +2970,13 @@ def build_weekly_summary(email, user_settings):
     ev = rec.get("ev", {}) if rec.get("week") == wk else {}
     journal = [j for j in load_json(JOURNAL_FILE, list) if j.get("email") == email and str(j.get("date", "")) >= wk]
     wins = sum(1 for j in journal if j.get("status") == "WIN"); losses = sum(1 for j in journal if j.get("status") == "LOSS"); be = sum(1 for j in journal if j.get("status") == "BE")
-    pnl = sum(float(j.get("pnl", 0) or 0) for j in journal if j.get("status") in ("WIN", "LOSS", "BE"))
-    cur = CURRENCY_MAP.get(user_settings.get("currency", "ZAR"), CURRENCY_MAP["ZAR"])["symbol"]
+    ccy = user_settings.get("currency", "ZAR")
+    pnl = sum(convert_amount(j.get("pnl", 0) or 0, j.get("currency") or "ZAR", ccy) for j in journal if j.get("status") in ("WIN", "LOSS", "BE"))
+    cur = CURRENCY_MAP.get(ccy, CURRENCY_MAP["ZAR"])["symbol"]
     sent_n = len(ev.get("sent", []))
     lines = ["📅 YOUR WEEK WITH AGENT 35", "", f"📨 Signals sent to you this week: {sent_n}"]
     if wins + losses + be:
-        lines.append(f"📊 Your finished trades: {wins} won, {losses} lost" + (f", {be} breakeven" if be else "") + f" ({cur}{pnl:+.2f})")
+        lines.append(f"📊 Your finished trades: {wins} won, {losses} lost" + (f", {be} breakeven" if be else "") + f" ({_sm(cur, pnl)})")
     elif sent_n:
         lines.append("📊 Your finished trades: none closed yet this week")
     held = [(k, len(ev.get(k, []))) for k in ("unconfirmed", "fvg", "cost", "learning", "overrisk") if ev.get(k)]
@@ -2983,8 +2984,190 @@ def build_weekly_summary(email, user_settings):
         lines += ["", "🔍 Setups the bot looked at but did NOT send:"] + [f"• {n} {_WEEK_LABELS[k]}" for k, n in held]
     lines += ["", "The bot only sends a signal when a full setup confirms, and it holds back anything weak on purpose. A quiet week with no signal is the filter doing its job, not the bot being switched off." if sent_n == 0 else
               "Every signal above passed the full checklist. Weeks differ - judge the bot over many trades, not one week.",
-              "", "Have a great weekend. Trade safe."]
+              ]
+    a45_block = a45_week_block(email, wk)
+    if a45_block: lines += [""] + a45_block
+    lines += ["", "Have a great weekend. Trade safe."]
     return "\n".join(lines)
+
+# ---- AGENT 45 IN THE WEEKLY SUMMARY, MONTHLY SUMMARY AND YEAR REVIEW ----
+PERIOD_FILE = os.path.join(BASE_DIR, "period_stats.json")          # per user, per month totals that survive the journal being trimmed
+REPORTS_SENT_FILE = os.path.join(BASE_DIR, "reports_sent.json")    # monthly / yearly reports already sent
+
+def _sm(sym, amt):
+    return f"{'+' if amt >= 0 else '-'}{sym}{abs(amt):,.2f}"
+
+def _a45_class(r):
+    return "BE" if abs(r) < 0.1 else ("WIN" if r > 0 else "LOSS")
+
+def a45_rows_for(email):
+    try:
+        return a45.user_journal(_a45_ctx, email) if a45 is not None else []
+    except Exception: return []
+
+def a45_enabled_for(email):
+    try: return bool(a45 is not None and a45.get_settings(_a45_ctx, email).get("enabled"))
+    except Exception: return False
+
+def a45_week_block(email, wk):
+    """Agent 45 lines for the Friday summary: only for users who use Agent 45 (switched on, or with scalps this week)."""
+    rows = [r for r in a45_rows_for(email) if str(r.get("closed", ""))[:10] >= wk]
+    if not rows and not a45_enabled_for(email): return []
+    out = ["⚡ YOUR WEEK WITH AGENT 45"]
+    if not rows: return out + ["No scalps closed this week."]
+    c = [_a45_class(r["r"]) for r in rows]; w, l, be = c.count("WIN"), c.count("LOSS"), c.count("BE")
+    net_r = sum(r["r"] for r in rows); money = sum(r["pnl"] for r in rows)
+    out.append(f"📊 {len(rows)} scalps: {w} won, {l} lost" + (f", {be} breakeven" if be else "") + f" ({net_r:+.1f}R, {_sm('$', money)})")
+    best = max(rows, key=lambda r: r["r"])
+    if best["r"] > 0: out.append(f"Best scalp: {best['symbol']} {best['r']:+.1f}R")
+    return out
+
+def _blank_stats():
+    return {"n": 0, "w": 0, "l": 0, "be": 0, "pnl_usd": 0.0, "r": 0.0, "pairs": {}}
+
+def _add_stat(b, cls, pnl_usd, r, sym):
+    b["n"] += 1; b[{"WIN": "w", "LOSS": "l", "BE": "be"}[cls]] += 1; b["pnl_usd"] += pnl_usd; b["r"] += r
+    pr = b["pairs"].setdefault(sym, {"n": 0, "pnl_usd": 0.0}); pr["n"] += 1; pr["pnl_usd"] += pnl_usd
+
+def rollup_period_stats():
+    """Fold every user's journal rows into per-month totals (money kept in USD). The journals only keep each user's last 100 trades,
+    so these totals are what the monthly and yearly reports are built from. A month's total is only replaced by a bigger count."""
+    try:
+        store = load_json(PERIOD_FILE, dict); changed = False
+        per = {}
+        for j in load_json(JOURNAL_FILE, list):
+            em = j.get("email"); st = j.get("status"); mo = str(j.get("date", ""))[:7]
+            if not em or st not in ("WIN", "LOSS", "BE") or len(mo) != 7: continue
+            usd = convert_amount(j.get("pnl", 0) or 0, j.get("currency") or "ZAR", "USD")
+            try: r = float(j.get("r", 0) or 0)
+            except (TypeError, ValueError): r = 0.0
+            _add_stat(per.setdefault(em, {}).setdefault(mo, {}).setdefault("a35", _blank_stats()), st, usd, r, j.get("symbol", "?"))
+        if a45 is not None:
+            for r in load_json(_a45_ctx.JOURNAL, list):
+                em = r.get("email"); mo = str(r.get("closed", ""))[:7]
+                if not em or len(mo) != 7: continue
+                _add_stat(per.setdefault(em, {}).setdefault(mo, {}).setdefault("a45", _blank_stats()), _a45_class(r["r"]), float(r.get("pnl", 0) or 0), float(r["r"]), r.get("symbol", "?"))
+        for em, months in per.items():
+            for mo, prods in months.items():
+                for prod, b in prods.items():
+                    old = store.setdefault(em, {}).setdefault(mo, {}).get(prod)
+                    if not old or b["n"] >= old["n"]:
+                        store[em][mo][prod] = b; changed = True
+        if changed: save_json(PERIOD_FILE, store)
+    except Exception as e: print(f"[ROLLUP] {e}", file=sys.stderr)
+
+def _merge_stats(blocks):
+    out = _blank_stats()
+    for b in blocks:
+        if not b: continue
+        for k in ("n", "w", "l", "be", "pnl_usd", "r"): out[k] += b[k]
+        for sym, pr in b["pairs"].items():
+            o = out["pairs"].setdefault(sym, {"n": 0, "pnl_usd": 0.0}); o["n"] += pr["n"]; o["pnl_usd"] += pr["pnl_usd"]
+    return out
+
+def _money(b, prod, ccy):
+    """Agent 35 money in the user's currency; Agent 45 money is always dollars (its own USD account)."""
+    if prod == "a45": return "$", b["pnl_usd"]
+    return CURRENCY_MAP.get(ccy, CURRENCY_MAP["ZAR"])["symbol"], convert_amount(b["pnl_usd"], "USD", ccy)
+
+def _stat_lines(title, prod, b, ccy):
+    if not b or not b["n"]: return []
+    sym, amt = _money(b, prod, ccy); wr = 100.0 * b["w"] / b["n"]
+    out = [title, f"📊 {b['n']} trades: {b['w']} won, {b['l']} lost" + (f", {b['be']} breakeven" if b["be"] else "") + f" ({wr:.0f}% win rate)",
+           f"💰 Result: {_sm(sym, amt)}" + (f" ({b['r']:+.1f}R)" if prod == "a45" else "")]
+    pairs = sorted(b["pairs"].items(), key=lambda kv: -kv[1]["pnl_usd"])
+    if len(pairs) >= 1 and pairs[0][1]["pnl_usd"] > 0:
+        out.append(f"🏆 Best pair: {pairs[0][0]} ({_sm(sym, _money({'pnl_usd': pairs[0][1]['pnl_usd']}, prod, ccy)[1])})")
+    if len(pairs) >= 2 and pairs[-1][1]["pnl_usd"] < 0:
+        out.append(f"⚠️ Weakest pair: {pairs[-1][0]} ({_sm(sym, _money({'pnl_usd': pairs[-1][1]['pnl_usd']}, prod, ccy)[1])})")
+    return out
+
+def _month_name(key): return datetime.strptime(key + "-01", "%Y-%m-%d").strftime("%B %Y")
+
+def build_monthly_report(email, month, ccy):
+    mo = (load_json(PERIOD_FILE, dict).get(email) or {}).get(month) or {}
+    a, b = mo.get("a35"), mo.get("a45")
+    if not ((a and a["n"]) or (b and b["n"])): return None
+    first = datetime.strptime(month + "-01", "%Y-%m-%d"); prev = (first - timedelta(days=1)).strftime("%Y-%m")
+    pm = (load_json(PERIOD_FILE, dict).get(email) or {}).get(prev) or {}
+    lines = [f"📆 YOUR {_month_name(month).upper()} REVIEW", ""]
+    lines += _stat_lines("🎯 AGENT 35", "a35", a, ccy)
+    if b and b["n"]: lines += ([""] if a and a["n"] else []) + _stat_lines("⚡ AGENT 45", "a45", b, ccy)
+    cmp = []
+    for prod, cur_b, lab in (("a35", a, "Agent 35"), ("a45", b, "Agent 45")):
+        pb = pm.get(prod)
+        if cur_b and cur_b["n"] and pb and pb["n"]:
+            sym, now_amt = _money(cur_b, prod, ccy); _, was_amt = _money(pb, prod, ccy)
+            cmp.append(f"{lab}: {_sm(sym, now_amt)} vs {_sm(sym, was_amt)} in {_month_name(prev).split()[0]} ({'up' if now_amt > was_amt else 'down'})")
+    if cmp: lines += ["", "↔️ Compared with last month"] + cmp
+    lines += ["", "Judge the bot over many trades, not one month. Trade safe."]
+    return "\n".join(lines)
+
+def build_year_review(email, year, ccy):
+    store = load_json(PERIOD_FILE, dict).get(email) or {}
+    def year_blocks(y):
+        ms = {m: v for m, v in store.items() if m.startswith(f"{y}-")}
+        return ms, _merge_stats([v.get("a35") for v in ms.values()]), _merge_stats([v.get("a45") for v in ms.values()])
+    months, a, b = year_blocks(year)
+    if not (a["n"] or b["n"]): return None
+    lines = [f"🎆 YOUR {year} REVIEW", ""]
+    lines += _stat_lines("🎯 AGENT 35", "a35", a, ccy)
+    if b["n"]: lines += ([""] if a["n"] else []) + _stat_lines("⚡ AGENT 45", "a45", b, ccy)
+    tot = {m: (v.get("a35") or _blank_stats())["pnl_usd"] + (v.get("a45") or _blank_stats())["pnl_usd"] for m, v in months.items()}
+    if len(tot) >= 2:
+        bm = max(tot, key=tot.get); wm = min(tot, key=tot.get)
+        lines += ["", f"📈 Best month: {_month_name(bm).split()[0]}", f"📉 Weakest month: {_month_name(wm).split()[0]}"]
+    prev_months, pa, pb = year_blocks(str(int(year) - 1))
+    cmp = []
+    for prod, cur_b, prev_b, lab in (("a35", a, pa, "Agent 35"), ("a45", b, pb, "Agent 45")):
+        if cur_b["n"] and prev_b["n"] >= 20:
+            sym, now_amt = _money(cur_b, prod, ccy); _, was_amt = _money(prev_b, prod, ccy)
+            wr_now = 100.0 * cur_b["w"] / cur_b["n"]; wr_was = 100.0 * prev_b["w"] / prev_b["n"]
+            cmp.append(f"{lab}: {_sm(sym, now_amt)} vs {_sm(sym, was_amt)} ({'up' if now_amt > was_amt else 'down'}), win rate {wr_now:.0f}% vs {wr_was:.0f}%, {cur_b['n']} vs {prev_b['n']} trades")
+    if cmp: lines += ["", f"↔️ {year} compared with {int(year) - 1}"] + cmp
+    lines += ["", f"Thank you for trading with us in {year}. Here's to a great {int(year) + 1}."]
+    return "\n".join(lines)
+
+def due_period_reports(now):
+    """Reports due now: a month ends on its last day from 18:00 UTC; a year on 31 Dec from 18:00 UTC. For three days afterwards anything missed is sent."""
+    import calendar
+    out = []
+    if now.day == calendar.monthrange(now.year, now.month)[1] and now.hour >= 18: out.append(("month", f"{now.year}-{now.month:02d}"))
+    if now.day <= 3: out.append(("month", (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")))
+    if now.month == 12 and now.day == 31 and now.hour >= 18: out.append(("year", str(now.year)))
+    if now.month == 1 and now.day <= 3: out.append(("year", str(now.year - 1)))
+    return out
+
+def maybe_send_period_reports(email, chat_id, user_settings, now=None):
+    """Called from the scan. Each report goes out once per user (remembered in reports_sent.json); a month or year with no trades sends nothing."""
+    sent_any = False
+    now = now or datetime.utcnow(); due = due_period_reports(now)
+    if not due: return False
+    try:
+        sent = load_json(REPORTS_SENT_FILE, dict); ccy = user_settings.get("currency", "ZAR")
+        for kind, key in due:
+            sk = f"{email}|{kind}|{key}"
+            if sk in sent: continue
+            text = build_monthly_report(email, key, ccy) if kind == "month" else build_year_review(email, key, ccy)
+            if text:
+                res = telegram_post("sendMessage", {"chat_id": chat_id, "text": text})
+                if not res.get("ok"): continue
+                sent_any = True
+            sent[sk] = now.isoformat()
+        save_json(REPORTS_SENT_FILE, sent)
+    except Exception as e: print(f"[REPORTS] {email}: {e}", file=sys.stderr)
+    return sent_any
+
+@app.route("/cron/report-preview")
+def cron_report_preview():
+    """Preview a report as text without sending: ?secret=...&kind=week|month|year&email=...&period=2026-12 (month) or 2026 (year)."""
+    if request.args.get("secret") != os.getenv("CRON_SECRET"): return jsonify({"error": "bad secret"}), 403
+    email = request.args.get("email", ""); kind = request.args.get("kind", "week"); period = request.args.get("period", "")
+    us = get_user_settings(email); ccy = us.get("currency", "ZAR"); rollup_period_stats()
+    if kind == "week": text = build_weekly_summary(email, us)
+    elif kind == "month": text = build_monthly_report(email, period or datetime.utcnow().strftime("%Y-%m"), ccy)
+    else: text = build_year_review(email, period or str(datetime.utcnow().year), ccy)
+    return jsonify({"email": email, "kind": kind, "text": text})
 
 def maybe_send_weekly_summary(email, chat_id, user_settings):
     """Friday after 15:00 UTC (17:00 SAST), once per user."""
@@ -3312,6 +3495,11 @@ def cron_scan():
         for _e, _cd in tg_users.items():
             if time.monotonic() - _t0 > SCAN_DEADLINE_S + 8: break
             if _cd.get("chat_id") and maybe_send_weekly_summary(_e, _cd["chat_id"], get_user_settings(_e)): sent.append(f"{_e}: weekly summary")
+    rollup_period_stats()
+    if due_period_reports(datetime.utcnow()):
+        for _e, _cd in tg_users.items():
+            if time.monotonic() - _t0 > SCAN_DEADLINE_S + 8: break
+            if _cd.get("chat_id") and maybe_send_period_reports(_e, _cd["chat_id"], get_user_settings(_e)): sent.append(f"{_e}: period report")
     learn = learning_pass(regular_syms, scalp_syms, _t0, SCAN_DEADLINE_S + 12)
     # record how healthy this run was, so /health (and the admin alert) can say when the data feed is the reason for silence
     system = load_json(SYSTEM_FILE, dict)
@@ -3338,7 +3526,7 @@ def cron_scan():
             rec = us_scan.get(email, {})
             mine = [x.split(" ", 1)[1] if " " in x else x for x in skipped if x.startswith(email)]
             if email in not_reached: mine = ["NOT REACHED: the scan hit its time limit before this user (starts with them next scan)"] + mine
-            got = [x for x in sent if x.startswith(email + ":") and not any(w in x for w in ("heads-up", "daily market watch", "weekly summary"))]
+            got = [x for x in sent if x.startswith(email + ":") and not any(w in x for w in ("heads-up", "daily market watch", "weekly summary", "period report"))]
             rec.update({"scan_at": nowi, "skips": mine[:4]})
             if got: rec["last_signal"] = nowi; rec["last_signal_pairs"] = [g.split(":", 1)[1] for g in got][:3]
             us_scan[email] = rec
