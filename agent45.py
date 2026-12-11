@@ -698,17 +698,25 @@ def scan(ctx, fetch=None, now=None, force=False):
     used_today = cu.get(day0, 0)
     bs = _BUDGET() if _BUDGET else {"per_minute_limit": 8, "daily_limit": 800}
     min_cap = max(1, int(bs.get("per_minute_limit", 8) * A45_MIN_SHARE))
-    day_left = int(bs.get("daily_limit", 800) * A45_DAILY_SHARE) - used_today
+    # Pace the daily share across the whole day. Before this, Agent 45 spent its credits as fast as it could from 00:00 UTC (02:00 SAST) and
+    # was out of data by mid-day, so signals only came in the early hours. Allow what a straight line through the day would have used, plus a small head start.
+    share_total = int(bs.get("daily_limit", 800) * A45_DAILY_SHARE)
+    secs_today = now % 86400
+    day_left = min(share_total, int(share_total * (secs_today / 86400.0) + max(10, share_total * 0.03))) - used_today
     open_syms = [o["symbol"] for o in openp.values()]
     pop = {}
     for _e, _c, us in users:
         for x in us["symbols"]: pop[x] = pop.get(x, 0) + 1
-    new_syms = [n for n in sorted(pop, key=lambda k: (-pop[k], k)) if n in SYM and n not in open_syms and market_open(n, now)]
+    new_syms = [n for n in sorted(pop, key=lambda k: (-pop[k], k)) if n in SYM and n not in open_syms and market_open(n, now)
+                and any(session_ok(us, now) and n in us["symbols"] for _e, _c, us in users)]      # no credits for a pair nobody can receive right now
+    if new_syms:                                  # when credits are tight, take turns so every pair gets scanned
+        r0 = int(now // 60) % len(new_syms); new_syms = new_syms[r0:] + new_syms[:r0]
     names = [n for n in dict.fromkeys(open_syms) if n in SYM]
     room = max(0, min(min_cap - len(names), day_left - len(names)))
     names += new_syms[:room]
     if len(new_syms) > room: info["budget_limited"] = f"{len(new_syms) - room} pair(s) skipped this minute to protect Agent 35's data credits"
-    if day_left <= 0: info["budget"] = "Agent 45's share of today's data credits is used - open scalps are still tracked"
+    if day_left <= 0: info["budget"] = "Agent 45 is keeping to its pace for today's data credits (open scalps are still tracked)"
+    info["credits_today"] = f"{used_today} of {share_total}"
     info["symbols"] = names
     cu[day0] = used_today + len(names)
     data = {}
