@@ -340,6 +340,61 @@ def news_blocked(st, sc, now):
     return None
 
 
+# ═════════════════════════════ POST-NEWS STUDY (records only, never sends a signal) ═════════════════════════════
+SHADOW = dict(wait_bars=3, spike_atr=4.0, hold=30, resolve_after_min=45, max_age_min=170, keep_rows=300)
+
+
+def _ccy_for(n):
+    if len(n) == 6 and n[:3] not in METALS_ENERGY and n[:3] not in CRYPTO: return {n[:3], n[3:]}
+    return {"USD"}
+
+
+def shadow_news(st, n, cs, now, cost_pct):
+    """After a high-impact release has had time to play out, replay three simple post-news trades on the 1-minute candles and add the
+    results to a running tally: CONTINUE (trade the spike), FADE (trade against it), PULLBACK (re-enter the spike direction after a 40% retrace).
+    Nothing is sent to anyone. It exists so we can see from real releases whether any of them earns money before one is ever offered."""
+    sh = st.setdefault("nshadow", {"done": [], "rows": [], "tot": {}})
+    ccy = _ccy_for(n); P0 = SHADOW
+    ts = [c[0] for c in cs]
+    for when, country, title in (st.get("news") or {}).get("events", []):
+        key = f"{n}|{int(when)}"
+        age = (now - when) / 60.0
+        if country not in ccy or key in sh["done"] or age < P0["resolve_after_min"] or age > P0["max_age_min"]: continue
+        sh["done"].append(key); del sh["done"][:-400]
+        i0 = next((i for i, t in enumerate(ts) if t >= when), None)
+        if i0 is None or i0 < 20 or i0 + P0["wait_bars"] + P0["hold"] + 20 >= len(cs): continue
+        o = [c[1] for c in cs]; h = [c[2] for c in cs]; l = [c[3] for c in cs]; c_ = [c[4] for c in cs]
+        A = atr(h[:i0], l[:i0], c_[:i0], 14)
+        A = A[-1] if hasattr(A, "__getitem__") else A
+        i = i0 + P0["wait_bars"] - 1; M = c_[i] - o[i0]
+        if not A or abs(M) < P0["spike_atr"] * A: continue
+        sgn = 1 if M > 0 else -1; ext = max(h[i0:i + 1]) if sgn == 1 else min(l[i0:i + 1]); price = c_[i]
+        cost = price * cost_pct / 100.0
+        def run(side, j, sl, tp):
+            ep = o[j]; sd = abs(ep - sl)
+            if sd <= 0: return None
+            for q in range(j, j + P0["hold"]):
+                if (side == 1 and l[q] <= sl) or (side == -1 and h[q] >= sl): return (-1.0 - cost / sd)
+                if (side == 1 and h[q] >= tp) or (side == -1 and l[q] <= tp): return (abs(tp - ep) / sd - cost / sd)
+            q = j + P0["hold"]; return (side * (c_[q] - ep) - cost) / sd
+        res = {}
+        sd0 = max(0.5 * abs(M), A); j = i + 1
+        res["continue"] = run(sgn, j, o[j] - sgn * sd0, o[j] + sgn * 2.0 * sd0)
+        res["fade"] = run(-sgn, j, ext + sgn * 0.5 * A, o[j] - sgn * 0.5 * abs(M))
+        target = ext - sgn * 0.4 * abs(M); jj = None
+        for k in range(i + 1, i + 16):
+            if (sgn == 1 and l[k] <= target) or (sgn == -1 and h[k] >= target): jj = k + 1; break
+        if jj is not None and jj + P0["hold"] + 1 < len(cs):
+            sl = target - sgn * 0.3 * abs(M); sd = abs(o[jj] - sl)
+            res["pullback"] = run(sgn, jj, sl, o[jj] + sgn * 1.5 * sd)
+        for v, r in res.items():
+            if r is None: continue
+            t = sh["tot"].setdefault(v, {"n": 0, "wins": 0, "net_r": 0.0})
+            t["n"] += 1; t["wins"] += 1 if r > 0 else 0; t["net_r"] = round(t["net_r"] + float(r), 3)
+            sh["rows"].append({"sym": n, "event": f"{country} {title}", "at": datetime.fromtimestamp(when, UTC).isoformat(), "variant": v, "spike_atr": round(float(abs(M) / A), 1), "r": round(float(r), 2)})
+        del sh["rows"][:-P0["keep_rows"]]
+
+
 # ═════════════════════════════ MESSAGES ═════════════════════════════
 def fp(x):
     return f"{x:,.2f}" if x >= 100 else (f"{x:.3f}" if x >= 10 else f"{x:.5f}")
@@ -721,6 +776,11 @@ def scan(ctx, fetch=None, now=None, force=False):
     sent_today = st.setdefault("sent_today", {})
     for k in [k for k in sent_today if k != day]: sent_today.pop(k)
     counts = sent_today.setdefault(day, {})
+    for n in names:                       # post-news study: record only, never sends anything
+        try:
+            _cs = data.get(n)
+            if _cs and len(_cs) >= 250: shadow_news(st, n, _cs, now, cost_pct_for(n, _cs[-1][4]))
+        except Exception as e: info.setdefault("shadow_error", str(e)[:80])
     for n in names:
         cs = data.get(n)
         if not cs or len(cs) < 250 or any(o["symbol"] == n for o in openp.values()): continue
@@ -772,6 +832,13 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
     esc = _html.escape
 
     def _me(): return session.get("user")
+
+    @app.route("/cron/a45-news-study")
+    def cron_a45_news_study():
+        if not cron_secret_ok(): return jsonify({"error": "bad secret"}), 403
+        sh = (ctx.load_json(ctx.STATE, dict) or {}).get("nshadow") or {}
+        tot = {v: {**t, "win_pct": round(100.0 * t["wins"] / t["n"], 0) if t["n"] else 0, "avg_r": round(t["net_r"] / t["n"], 2) if t["n"] else 0} for v, t in (sh.get("tot") or {}).items()}
+        return jsonify({"totals": tot, "last_rows": (sh.get("rows") or [])[-20:]})
 
     @app.route("/cron/a45-scan")
     def cron_a45_scan():
