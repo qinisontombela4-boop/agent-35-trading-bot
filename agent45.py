@@ -34,7 +34,7 @@ _EST_SPREAD = None; _GET_VALUES = None; _BUDGET = None
 LOCKED = os.getenv("A45_LOCKED", "off").lower() == "on"      # Agent 45 is in its live test period (December): users opt in from the Agent 45 Settings page. Set A45_LOCKED=on on Render to lock it again
 A45_MAX_SYMBOLS_PER_USER = int(os.getenv("A45_MAX_SYMBOLS_PER_USER", "4"))
 A45_MIN_SHARE = float(os.getenv("A45_MIN_SHARE", "0.5"))      # share of the Twelve Data per-minute budget Agent 45 may use
-A45_DAILY_SHARE = float(os.getenv("A45_DAILY_SHARE", "0.4"))  # share of the daily credits Agent 45 may use (the rest stays for Agent 35)
+A45_DAILY_SHARE = float(os.getenv("A45_DAILY_SHARE", "0.65"))  # share of the daily credits Agent 45 may use (the rest stays for Agent 35)
 
 
 def _contract_size(n):
@@ -90,7 +90,7 @@ MAX_JOURNAL = 4000
 SESSION_HOURS_UTC = {"Asia": (0, 9), "London": (8, 17), "New York": (13, 22)}     # identical to Agent 35
 ALL_SESSIONS = list(SESSION_HOURS_UTC)
 # smooth (move-to-breakeven / lock profit) is OFF by default: on 3 months of gold M1 it cut the scalp edge from +11.1R to +3.9R (81 vs 86 trades); users can still switch it on
-DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD"], "max_per_day": 20, "sessions": list(ALL_SESSIONS), "smooth": False}
+DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD", "USDJPY"], "max_per_day": 20, "sessions": list(ALL_SESSIONS), "smooth": False}
 
 
 def session_ok(us, now):
