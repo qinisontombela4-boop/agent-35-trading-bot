@@ -857,6 +857,19 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
             st = ctx.load_json(ctx.STATE, dict) or {}; st["scan_lock"] = 0; ctx.save_json(ctx.STATE, st)
             return jsonify({"ok": False, "error": str(e)[:200]})
 
+    @app.route("/cron/a45-status")
+    def cron_a45_status():
+        """Read-only: what the last scan did. Never runs a scan, so it can't collide with the cron job."""
+        if not cron_secret_ok(): return jsonify({"error": "bad secret"}), 403
+        st = ctx.load_json(ctx.STATE, dict) or {}
+        now = time.time(); day = datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%d")
+        users = _recipients(ctx)
+        return jsonify({"ok": True, "now_utc": datetime.fromtimestamp(now, UTC).isoformat(), "last_scan": st.get("last_scan"),
+                        "last_scan_info": st.get("last_info"), "last_signal": st.get("last_signal"), "guard": st.get("guard"),
+                        "sent_today": (st.get("sent_today") or {}).get(day, {}), "open_scalps": len(st.get("open") or {}),
+                        "credits_today": (st.get("calls") or {}).get(day, 0),
+                        "enabled_users": [{"pairs": us["symbols"], "sessions": us["sessions"], "session_open_now": session_ok(us, now)} for _e, _c, us in users]})
+
     def _feed_note():
         st = ctx.load_json(ctx.STATE, dict) or {}
         used = (st.get("calls") or {}).get(datetime.now(UTC).strftime("%Y-%m-%d"), 0)
