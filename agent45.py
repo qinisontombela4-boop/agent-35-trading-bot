@@ -538,9 +538,15 @@ def user_journal(ctx, email):
     return [r for r in (ctx.load_json(ctx.JOURNAL, list) or []) if r.get("email") == email]
 
 
+def row_class(r):
+    """WIN / LOSS / BE for one journal row. A scalp stopped at break-even (or within 0.1R of it) is BE, never a loss - the small spread cost must not turn it red."""
+    return "BE" if (r.get("reason") == "BE" or abs(r.get("r", 0)) < 0.1) else ("WIN" if r.get("r", 0) > 0 else "LOSS")
+
+
 def _stats(rows):
-    n = len(rows); w = sum(1 for r in rows if r["r"] > 0)
-    return {"n": n, "win": (100.0 * w / n if n else 0.0), "net_r": sum(r["r"] for r in rows), "pnl": sum(r["pnl"] for r in rows)}
+    n = len(rows); w = sum(1 for r in rows if row_class(r) == "WIN"); b = sum(1 for r in rows if row_class(r) == "BE")
+    return {"n": n, "wins": w, "be": b, "losses": n - w - b, "win": (100.0 * w / n if n else 0.0),
+            "net_r": sum(r["r"] for r in rows), "pnl": sum(r["pnl"] for r in rows)}
 
 
 # ═════════════════════════════ PER-USER TRADE TRACKING (TOOK / break-even / close / still-going) ═════════════════════════════
@@ -551,6 +557,7 @@ def _finish_taker(ctx, st, sid, t, email, tk, px, reason, ts, cost_pct):
     """Close ONE user's tracked scalp: journal row + Telegram result. BE / LOCK closes are remembered so a late 'I kept my original stop' tap can correct them."""
     side, fill, sl = t["side"], t["fill"], t["sl"]
     r = calc_r(side, fill, px, sl, cost_pct)
+    if reason == "BE": r = 0.0                                  # stopped at the entry price: break-even, not a small loss
     pnl = r * tk["balance"] * tk["risk_pct"] / 100.0
     ctx.send(tk["chat_id"], result_message(t["symbol"], side, fill, px, reason, r, pnl))
     _journal_add(ctx, [{"email": email, "sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(),
@@ -831,7 +838,7 @@ def _daily_summary(ctx, users, day):
         rows = [r for r in j if r.get("email") == email and str(r.get("closed", ""))[:10] == day]
         if not rows: continue
         s = _stats(rows)
-        ctx.send(cid, f"📊 Agent 45 summary {day} (UTC)\nScalps {s['n']} | Win rate {s['win']:.0f}% | Net {s['net_r']:+.2f}R (${s['pnl']:+,.2f})")
+        ctx.send(cid, f"📊 Agent 45 summary {day} (UTC)\nScalps {s['n']} ({s['wins']} won, {s['be']} break-even, {s['losses']} lost) | Win rate {s['win']:.0f}% | Net {s['net_r']:+.2f}R (${s['pnl']:+,.2f})")
 
 
 # ═════════════════════════════ WEB PAGES ═════════════════════════════
@@ -897,12 +904,12 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         email = _me(); us = get_settings(ctx, email); st = ctx.load_json(ctx.STATE, dict) or {}
         tg = (ctx.load_json(ctx.TG, dict) or {}).get(email, {}).get("chat_id")
         jr = user_journal(ctx, email); s_all = _stats(jr); per = _periods(jr)
-        wins = sum(1 for r in jr if r["r"] > 0); losses = sum(1 for r in jr if r["r"] <= 0)
+        wins = s_all["wins"]; losses = s_all["losses"]; bes = s_all["be"]
         opn = [o for o in (st.get("open") or {}).values() if email in (o.get("takers") or {})]
         waiting = [o for o in (st.get("open") or {}).values() if any(r["email"] == email for r in o["recipients"]) and email not in (o.get("takers") or {}) and time.time() - o.get("created", 0) <= SIGNAL_VALID_MIN * 60 + 30]
         lastpx = st.get("last_px") or {}
         opn_html = "".join(f"<tr><td style='font-weight:700'>{esc(o['symbol'])}</td><td>{'BUY' if o['side']==1 else 'SELL'}</td><td>{fp(o.get('fill') or o['entry'])}</td><td>{fp(o['sl'])}</td><td>{fp(o['tp'])}</td><td>{gauge_html(o['side'], o.get('fill') or o['entry'], o['sl'], o['tp'], lastpx.get(o['symbol']), track='#2d1f52')}</td></tr>" for o in opn) or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:14px'>No open scalps.</td></tr>"
-        rows = "".join(f"<tr><td style='color:#b4a7d6'>{esc(str(r.get('closed',''))[5:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td><span class='pill {'pill-win' if r['r']>0 else 'pill-loss'}'>{esc(r['reason'])}</span></td><td>{r['r']:+.2f}R</td><td style='font-weight:700;color:{_col(r['pnl'])}'>{_money(r['pnl'])}</td></tr>" for r in reversed(jr[-8:])) or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:20px'>No scalps yet.</td></tr>"
+        rows = "".join(f"<tr><td style='color:#b4a7d6'>{esc(str(r.get('closed',''))[5:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td><span class='pill {'pill-took' if row_class(r)=='BE' else ('pill-win' if r['r']>0 else 'pill-loss')}'>{esc(r['reason'])}</span></td><td>{r['r']:+.2f}R</td><td style='font-weight:700;color:{_col(r['pnl'])}'>{_money(r['pnl'])}</td></tr>" for r in reversed(jr[-8:])) or "<tr><td colspan=6 style='color:#7c6fa3;text-align:center;padding:20px'>No scalps yet.</td></tr>"
         last = st.get("last_scan"); g = st.get("guard") or {}
         paused = g.get("pause_until", 0) > time.time()
         status = "🔒 Still testing" if LOCKED else ("🟢 ON" if us["enabled"] else "⚪ OFF")
@@ -914,7 +921,7 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         content = f"""<div style='max-width:1600px;margin:0 auto;padding:14px 14px 0'>{warn}</div>
 <div class='main'>
 <div class='card'><div class='card-title'>Total Profit & Loss</div><div class='card-value' style='color:{_col(s_all['pnl'])}'>{_money(s_all['pnl'])}</div><div style='background:#0e0820;border-radius:10px;padding:10px;margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:8px'>{pc('TODAY', per['today'])}{pc('WEEK', per['week'])}{pc('MONTH', per['month'])}{pc('YEAR', per['year'])}</div><div class='card-sub'>Net result: {s_all['net_r']:+.2f}R</div></div>
-<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}{(' • ' + str(len(waiting)) + ' awaiting your TOOK/SKIP') if waiting else ''}</div>{pw}</div>
+<div class='card'><div class='card-title'>Performance</div><div class='card-value'>{s_all['n']} Trades • {s_all['win']:.0f}% WR</div><div class='card-sub'>✅ Wins: {wins} 🟰 BE: {bes} ❌ Losses: {losses}<br><br>Telegram: {'✅ Connected' if tg else '⚠️ Not linked'}<br>Open scalps: {len(opn)}{(' • ' + str(len(waiting)) + ' awaiting your TOOK/SKIP') if waiting else ''}</div>{pw}</div>
 <div class='card'><div class='card-title'>Account Overview</div><div class='card-value'>${us['balance']:,.0f}</div><div class='card-sub'>Risk: {us['risk_pct']:g}% per scalp • Max {us['max_per_day']} signals/day<br>Pairs: {esc(', '.join(us['symbols']))}<br>Sessions: {esc(', '.join(us['sessions']))} • Smooth: {'on' if us['smooth'] else 'off'}<br><a href='/a45/settings' style='color:#c084fc;text-decoration:none;font-weight:700'>Edit Settings →</a></div></div>
 <div class='card'><div class='card-title'>Quick Actions</div><div style='display:flex;flex-direction:column;gap:2px;margin-top:8px'><a href='/a45/signals' onclick="this.querySelector('button').innerHTML='⏳ Scanning...'; this.querySelector('button').disabled=true;"><button class='btn-primary'>🔍 Scan Market Now</button></a><a href='/a45/test' class='btn-secondary' style='border-color:#a855f7;color:#d8b4fe'>🧪 Test Agent 45 Signal</a><a href='/a45/export' class='btn-secondary'>📥 Export Journal CSV</a><a href='/a45/clear' class='btn-secondary' style='color:#ef4444'>Clear Open Scalps ({len(opn)})</a>{admin_link}</div></div>
 </div>
@@ -933,7 +940,7 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
             d = str(r.get("closed", ""))[:10]
             return (period == "today" and d == today) or (period == "week" and d >= wk) or (period == "month" and d.startswith(n.strftime("%Y-%m"))) or (period == "year" and d.startswith(n.strftime("%Y"))) or period not in ("today", "week", "month", "year")
         fl = [r for r in jr if keep(r)]; s = _stats(fl); per = _periods(jr)
-        rows = "".join(f"<tr><td style='color:#b4a7d6'>{esc(str(r.get('closed',''))[:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td>{fp(r['fill'])}</td><td>{fp(r['exit'])}</td><td><span class='pill {'pill-win' if r['r']>0 else 'pill-loss'}'>{esc(r['reason'])}</span></td><td>{r['r']:+.2f}R</td><td style='font-weight:700;color:{_col(r['pnl'])}'>{_money(r['pnl'])}</td></tr>" for r in reversed(fl[-300:])) or "<tr><td colspan=8 style='color:#7c6fa3;text-align:center;padding:20px'>No scalps yet.</td></tr>"
+        rows = "".join(f"<tr><td style='color:#b4a7d6'>{esc(str(r.get('closed',''))[:16].replace('T',' '))}</td><td style='font-weight:700'>{esc(r['symbol'])}</td><td>{'BUY' if r['side']==1 else 'SELL'}</td><td>{fp(r['fill'])}</td><td>{fp(r['exit'])}</td><td><span class='pill {'pill-took' if row_class(r)=='BE' else ('pill-win' if r['r']>0 else 'pill-loss')}'>{esc(r['reason'])}</span></td><td>{r['r']:+.2f}R</td><td style='font-weight:700;color:{_col(r['pnl'])}'>{_money(r['pnl'])}</td></tr>" for r in reversed(fl[-300:])) or "<tr><td colspan=8 style='color:#7c6fa3;text-align:center;padding:20px'>No scalps yet.</td></tr>"
         def chip(k, label): return f"<a href='/a45/journal?period={k}' style='padding:7px 14px;border-radius:20px;text-decoration:none;font-size:11px;font-weight:600;{'background:var(--accent);color:white;border:1px solid var(--accent)' if period==k or (k=='all' and period not in ('today','week','month','year')) else 'background:var(--panel-2);border:1px solid var(--border);color:var(--muted-2)'}'>{label}</a>"
         card = lambda t, v, c=None: f"<div class='card'><div class='card-title'>{t}</div><div class='card-value' style='font-size:18px;{'color:'+c if c else ''}'>{v}</div></div>"
         content = f"""<div style='max-width:1400px;margin:0 auto;padding:14px'>
