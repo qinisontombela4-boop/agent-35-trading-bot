@@ -19,6 +19,10 @@ from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
+try:
+    import smc_tags as _TAGS
+except Exception:      # the test tag is optional: no file = no tag, nothing else changes
+    _TAGS = None
 try: import trade_mgmt as tm          # the same break-even / profit-lock rules Agent 35's Smooth mode uses
 except Exception: tm = None
 
@@ -400,7 +404,10 @@ def fp(x):
     return f"{x:,.2f}" if x >= 100 else (f"{x:.3f}" if x >= 10 else f"{x:.5f}")
 
 
-def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.0):
+TAG_LINE = "🧪 Test tag: price is inside a live 1-minute order block. We are tracking whether tagged signals do better. It does not change the signal."
+
+
+def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.0, tag=False):
     pct = lambda x: abs(x - entry) / entry * 100
     units = balance * risk_pct / 100 / risk
     cs = sc.get("contract_size", 1.0)
@@ -416,6 +423,7 @@ def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.
         f"Valid {SIGNAL_VALID_MIN} min. Skip if price is already {'above' if side == 1 else 'below'} {fp(chase)}.",
         f"Time exit: close at market after {P['max_hold_bars'] * TFM} min if neither level is hit.",
         f"Est. cost: {cost_r:.2f}R. Not an official signal - trade at your own risk.",
+    ] + ([TAG_LINE] if tag else []) + [
         f"⏱ Tap TOOK ENTRY within {SIGNAL_VALID_MIN} minutes to have Agent 45 track this trade for you.",
     ])
 
@@ -561,7 +569,7 @@ def _finish_taker(ctx, st, sid, t, email, tk, px, reason, ts, cost_pct):
     pnl = r * tk["balance"] * tk["risk_pct"] / 100.0
     ctx.send(tk["chat_id"], result_message(t["symbol"], side, fill, px, reason, r, pnl))
     _journal_add(ctx, [{"email": email, "sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(),
-                        "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "pnl": round(pnl, 2), "closed": datetime.fromtimestamp(ts, UTC).isoformat()}])
+                        "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "pnl": round(pnl, 2), "closed": datetime.fromtimestamp(ts, UTC).isoformat(), "tag": bool(t.get("tag"))}])
     if reason in ("BE", "LOCK"):
         dn = st.setdefault("done", {})
         dn[f"{sid}|{email}"] = {"sid": sid, "email": email, "symbol": t["symbol"], "side": side, "fill": fill, "sl": sl, "tp": t["tp"], "bar_time": t["bar_time"], "cost_pct": cost_pct,
@@ -779,7 +787,7 @@ def scan(ctx, fetch=None, now=None, force=False):
                 for em_, tk_ in list(t["takers"].items()):          # anyone still holding (should be nobody) leaves with the signal
                     _finish_taker(ctx, st, sid, t, em_, tk_, px, reason, ts, cost_pct)
                 sl_log = st.setdefault("signal_log", [])
-                sl_log.append({"sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(), "fill": fill, "exit": px, "reason": reason, "r": round(r, 3)})
+                sl_log.append({"sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(), "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "tag": bool(t.get("tag"))})
                 del sl_log[:-500]
                 st.setdefault("last_exit", {})[t["symbol"]] = ts
                 openp.pop(sid); info["closed"] += 1; done = True
@@ -810,10 +818,14 @@ def scan(ctx, fetch=None, now=None, force=False):
         if news_blocked(st, sc, now): info.setdefault("news_skips", []).append(n); continue
         if not guard.allow(now): info["guard"] = "paused (daily loss limit or loss streak)"; continue
         rcs = []
+        tag = False                                    # test tag: only a label, never blocks a signal
+        if _TAGS is not None:
+            try: tag = bool(_TAGS.a45_in_order_block(cs, row["side"], row["entry"], row["risk"]))
+            except Exception as e: info.setdefault("tag_error", str(e)[:80])
         for email, cid, us in users:
             if n not in us["symbols"] or counts.get(email, 0) >= us["max_per_day"] or not session_ok(us, now): continue
             sid = f"{n}-{bar}"
-            msg = signal_message(sc, row["side"], row["entry"], row["sl"], row["tp"], row["risk"], us["balance"], us["risk_pct"], cost_pct)
+            msg = signal_message(sc, row["side"], row["entry"], row["sl"], row["tp"], row["risk"], us["balance"], us["risk_pct"], cost_pct, tag)
             if ctx.send(cid, msg, signal_buttons(sid)):
                 counts[email] = counts.get(email, 0) + 1
                 rcs.append({"email": email, "chat_id": cid, "balance": us["balance"], "risk_pct": us["risk_pct"], "smooth": us["smooth"]})
@@ -821,7 +833,7 @@ def scan(ctx, fetch=None, now=None, force=False):
         if rcs:
             sid = f"{n}-{bar}"
             openp[sid] = {"symbol": n, "side": row["side"], "bar_time": bar, "entry": row["entry"], "sl": row["sl"], "tp": row["tp"], "risk": row["risk"],
-                          "fill": None, "bars_held": 0, "cost_pct": cost_pct, "recipients": rcs, "takers": {}, "created": now}
+                          "fill": None, "bars_held": 0, "cost_pct": cost_pct, "recipients": rcs, "takers": {}, "created": now, "tag": tag}
             info["signals"] += 1
             st["last_signal"] = {"symbol": n, "side": row["side"], "at": datetime.fromtimestamp(now, UTC).isoformat(), "sent_to": len(rcs)}
     st["guard"] = guard.to_dict()
@@ -863,6 +875,21 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
             print(f"[A45 SCAN] {e}", flush=True)
             st = ctx.load_json(ctx.STATE, dict) or {}; st["scan_lock"] = 0; ctx.save_json(ctx.STATE, st)
             return jsonify({"ok": False, "error": str(e)[:200]})
+
+    @app.route("/cron/a45-tags")
+    def cron_a45_tags():
+        """Test tag results: every signal Agent 45 sent since the tag was switched on, tagged vs not tagged (signal level, plain stop/target)."""
+        if not cron_secret_ok(): return jsonify({"error": "bad secret"}), 403
+        st = ctx.load_json(ctx.STATE, dict) or {}
+        rows = [x for x in (st.get("signal_log") or []) if "tag" in x]
+        def agg(rs):
+            n = len(rs); w = sum(1 for x in rs if x["r"] >= 0.1); b = sum(1 for x in rs if abs(x["r"]) < 0.1); net = sum(x["r"] for x in rs)
+            return {"signals": n, "won": w, "break_even": b, "lost": n - w - b, "win_pct": round(100.0 * w / n, 1) if n else None, "net_R": round(net, 2), "avg_R": round(net / n, 3) if n else None}
+        a = agg([x for x in rows if x["tag"]]); b = agg([x for x in rows if not x["tag"]])
+        verdict = "not enough signals yet (aim for 30+ tagged and 30+ untagged)" if min(a["signals"], b["signals"]) < 30 else (
+            "tagged signals are doing better" if (a["avg_R"] or 0) > (b["avg_R"] or 0) + 0.1 else "no clear difference - consider removing the tag")
+        return jsonify({"ok": True, "tag": "inside a live 1-minute order block", "tagged": a, "untagged": b, "verdict": verdict,
+                        "backtest_reference": "tagged +0.48R vs untagged +0.01R per signal (gold + USDJPY, Aug-Dec 2026, 118 signals)"})
 
     @app.route("/cron/a45-status")
     def cron_a45_status():
