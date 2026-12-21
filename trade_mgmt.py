@@ -121,3 +121,87 @@ def shift_check(entry, sl, tp, is_bull, candles, opened, to_dt):
     if cur <= peak * (1 - SHIFT_GIVEBACK):
         return {"peak_r": round(peak, 2), "cur_r": round(cur, 2), "price": close}
     return None
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# SMART PROFIT-LOCK TIPS - advice only. For a trade whose stop is still the ORIGINAL one (Smooth mode off, or the user kept the original stop),
+# tell the trader when a profit is big enough that a tighter stop is worth considering. It never changes the journal or the stop.
+# Levels differ by market type. Backtest (495 trades, 14 pairs): a forced trailing lock cost profit on gold, indices and crypto (their winners often
+# pull back and still reach the target) and helped on forex, so those get a loose lock and forex a tighter one.
+#   (arm_R = profit at which the tip starts, give_back = share of the peak profit the suggested stop leaves room for)
+# ---------------------------------------------------------------------------------------------------------------------
+LOCK_PROFILES = {"forex": (1.5, 0.30), "gold": (2.0, 0.35), "index": (2.0, 0.35), "crypto": (2.0, 0.50)}
+LOCK_MIN_STEP_R = 0.3        # a new tip is only sent when the suggested stop improves by at least this much
+_INDICES = ("SPX500", "US30", "NAS100", "GER40", "UK100", "FRA40", "ESP35", "ITA40", "JPN225", "AUS200", "USOIL", "UKOIL")
+_CRYPTO_T = ("BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "DOT", "AVAX", "LINK", "MATIC", "LTC")
+
+
+def asset_class(symbol):
+    s = str(symbol).upper()
+    if s.startswith("XAU") or s.startswith("XAG"): return "gold"
+    if any(s.startswith(c) for c in _CRYPTO_T): return "crypto"
+    if s in _INDICES: return "index"
+    return "forex"
+
+
+def smart_lock_tip(symbol, entry, sl, is_bull, candles, opened, to_dt, last_tip_r=0.0):
+    """Replay `candles` from `opened` (the trade must still be open). Returns None, or
+    {"peak_r", "cur_r", "lock_r", "lock_price"}: a stop level worth considering. Only when the profit passed the arm level for this
+    market type, the price is still above the suggested stop, and the suggestion is at least LOCK_MIN_STEP_R better than the last tip."""
+    entry, sl = float(entry), float(sl)
+    risk = abs(entry - sl)
+    if risk <= 0: return None
+    arm, give = LOCK_PROFILES[asset_class(symbol)]
+    d = 1.0 if is_bull else -1.0
+    peak, last = 0.0, None
+    for k in candles:
+        kt = to_dt(k)
+        if opened and kt and kt < opened: continue
+        fav = float(k["high"]) if is_bull else float(k["low"])
+        peak = max(peak, (fav - entry) * d / risk); last = k
+    if last is None or peak < arm: return None
+    lock_r = round(peak * (1 - give), 2)
+    cur = (float(last["close"]) - entry) * d / risk
+    if lock_r < float(last_tip_r or 0) + LOCK_MIN_STEP_R or cur <= lock_r: return None
+    return {"peak_r": round(peak, 2), "cur_r": round(cur, 2), "lock_r": lock_r, "lock_price": entry + d * lock_r * risk}
+
+
+def lock_tip_message(symbol, is_bull, tip, dp):
+    side = "BUY" if is_bull else "SELL"
+    return (f"💡 PROFIT-LOCK TIP - {symbol} {side}: your trade reached +{tip['peak_r']:.1f}R (now {tip['cur_r']:+.1f}R).\n"
+            f"If you want to protect it, a stop around {tip['lock_price']:.{dp}f} would secure about +{tip['lock_r']:.1f}R and still leave room for a normal pullback.\n"
+            f"This is a suggestion only. Your original stop and target stay valid, and the bot's journal keeps following them.")
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# CONTRADICTING TRADES - a new signal that bets against an open trade that is in profit (e.g. BTCUSD SELL open, then EURUSD BUY).
+# Each trade is a bet on currencies: BUY EURUSD = +EUR -USD. Two trades contradict when they take opposite sides of the same currency.
+# ---------------------------------------------------------------------------------------------------------------------
+_FX = {"USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "ZAR"}
+
+
+def exposure(symbol, is_bull):
+    """{currency: +1/-1}. Empty for markets this check does not cover (indices, oil)."""
+    s = str(symbol).upper(); sg = 1 if is_bull else -1
+    if len(s) == 6 and s[:3] in _FX and s[3:] in _FX: return {s[:3]: sg, s[3:]: -sg}
+    if s.endswith("USD") and (s.startswith("XAU") or s.startswith("XAG") or any(s.startswith(c) for c in _CRYPTO_T)):
+        return {"USD": -sg}
+    return {}
+
+
+def contradiction(sym_open, bull_open, sym_new, bull_new):
+    """None, or {"ccy", "weak"}: the currency the two trades disagree on. weak=True when the link is only through USD vs crypto/gold."""
+    a, b = exposure(sym_open, bull_open), exposure(sym_new, bull_new)
+    for c in a:
+        if c in b and a[c] != b[c]:
+            weak = asset_class(sym_open) in ("crypto",) or asset_class(sym_new) in ("crypto",)
+            return {"ccy": c, "weak": weak}
+    return None
+
+
+def contradiction_message(sym_open, bull_open, cur_r, lock_r, lock_price, sym_new, bull_new, c, dp):
+    so, sn = ("BUY" if bull_open else "SELL"), ("BUY" if bull_new else "SELL")
+    wk = "\n(The link between crypto and the dollar is looser than between two currency pairs, so treat this as a lighter warning.)" if c["weak"] else ""
+    return (f"⚠️ HEADS-UP: the new {sym_new} {sn} signal leans the opposite way on the {c['ccy']} from your open {sym_open} {so}, which is in profit ({cur_r:+.1f}R).\n"
+            f"If the market is turning on the {c['ccy']}, that profit could slip away. Consider locking some of it: a stop near {lock_price:.{dp}f} would secure about +{lock_r:.1f}R.{wk}\n"
+            f"Suggestion only - nothing is changed for you.")
