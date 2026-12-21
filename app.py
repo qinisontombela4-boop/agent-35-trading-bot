@@ -365,7 +365,7 @@ def maybe_send_pause_notice(email, chat_id, why):
 
 def get_user_settings(email):
     settings = load_json(SETTINGS_FILE, dict)
-    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False,"one_per_group":True,"smart_sizing":True}
+    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False,"one_per_group":True,"smart_sizing":True,"profit_lock_tips":True}
     s = settings.get(email, default)
     if email in settings and "smart_sizing" not in s: s["smart_sizing"] = False      # existing users keep their exact risk until they opt in
     for k,v in default.items():
@@ -672,6 +672,29 @@ def correlated_open_trade(email, symbol):
     for v in load_json(TRACK_FILE, dict).values():
         if v.get("email") == email and v.get("symbol") in grp and v.get("symbol") != symbol: return v.get("symbol")
     return None
+
+def contradiction_heads_up(email, chat_id, sym, r, settings):
+    """A new signal was just sent. If it leans the opposite way (on a shared currency) from one of this user's OPEN trades that is in profit,
+    send a suggestion to lock some of that profit. Advice only; never blocks or changes anything."""
+    if tm is None or not chat_id or not os.getenv("TELEGRAM_BOT_TOKEN") or not settings.get("profit_lock_tips", True): return 0
+    bull_new = "BULLISH" in str(r.get("bias", "")).upper(); n = 0
+    tracked = load_json(TRACK_FILE, dict); dirty = False
+    for sid, v in tracked.items():
+        if v.get("email") != email or v.get("symbol") == sym: continue
+        try:
+            e_, sl_, lp = float(v.get("entry")), float(v.get("sl")), float(v.get("last_px"))
+        except (TypeError, ValueError): continue
+        bull_o = "BULLISH" in str(v.get("bias", "")).upper(); risk = abs(e_ - sl_)
+        if risk <= 0: continue
+        d_ = 1.0 if bull_o else -1.0; cur_r = (lp - e_) * d_ / risk
+        c = tm.contradiction(v.get("symbol"), bull_o, sym, bull_new)
+        key = f"{sym}|{datetime.utcnow().strftime('%Y%m%d')}"
+        if not c or cur_r < 0.5 or key in (v.get("contra_sent") or []): continue
+        lock_r = max(0.1, round(cur_r * 0.5, 1)); lock_price = e_ + d_ * lock_r * risk
+        telegram_post("sendMessage", {"chat_id": chat_id, "text": tm.contradiction_message(v.get("symbol"), bull_o, cur_r, lock_r, lock_price, sym, bull_new, c, eng.price_decimals(v.get("symbol")))})
+        v.setdefault("contra_sent", []).append(key); dirty = True; n += 1
+    if dirty: save_json(TRACK_FILE, tracked)
+    return n
 
 def generate_ref_code(email):
     code_file = load_json(REF_CODE_FILE, dict)
@@ -1242,7 +1265,7 @@ def settings_page():
     if not session.get("user"): return redirect("/login")
     email=session.get("user"); is_admin=email=="admin@agent35.com"
     if request.method=="POST":
-        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","one_per_group":request.form.get("one_per_group")!="no","smart_sizing":request.form.get("smart_sizing")=="yes","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
+        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","one_per_group":request.form.get("one_per_group")!="no","smart_sizing":request.form.get("smart_sizing")=="yes","profit_lock_tips":request.form.get("profit_lock_tips")!="no","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
         save_user_settings(email,new_settings)
         return redirect("/dashboard")
     s=get_user_settings(email)
@@ -1271,6 +1294,7 @@ def settings_page():
 <div class='card'><div class='card-title'>Smart position sizing</div><select name='smart_sizing' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('smart_sizing',False) else ''}>📐 On - gold risks 1.5x your setting (max 3%), BTCUSD half</option><option value='no' {'selected' if not s.get('smart_sizing',False) else ''}>⚪ Off - the same risk % on every pair</option></select></div>
 <div class='card'><div class='card-title'>Fast 1:1 trades</div><select name='fast_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚡ On - also send quick 1:1 trades</option><option value='no' {'selected' if not s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚪ Off - only trades that reach my reward ratio</option></select></div>
 <div class='card'><div class='card-title'>Market-shift alert - close before a reversal</div><select name='shift_guard' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('shift_guard',True) else ''}>🛡️ On - warn me to close when the market turns</option><option value='no' {'selected' if not s.get('shift_guard',True) else ''}>⚪ Off - I only close at TP/SL</option></select></div>
+<div class='card'><div class='card-title'>Profit-lock tips &amp; contradiction heads-ups</div><select name='profit_lock_tips' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('profit_lock_tips',True) else ''}>💡 On - suggest a safer stop when a trade is well in profit, and warn me when a new signal leans against an open profitable trade</option><option value='no' {'selected' if not s.get('profit_lock_tips',True) else ''}>⚪ Off - no tips (suggestions only, the bot never moves anything)</option></select></div>
 <div class='card'><div class='card-title'>Smooth mode - protect your profits</div><select name='smooth_mode' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('smooth_mode',False) else ''}>⚪ Off - I manage my own stop</option><option value='yes' {'selected' if s.get('smooth_mode',False) else ''}>🔒 On - tell me when to move my stop</option></select></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Watchlist (up to {MAX_SYMBOLS_PER_USER}) - <span id='symcount' style='color:#10b981'></span></div><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:6px;max-height:380px;overflow-y:auto;margin-top:10px;padding-right:4px'>{symbols_html}</div></div>
 {sym_js}
@@ -2766,6 +2790,19 @@ def cron_track_check():
         else:
             outcome, current = check_trade_outcome(entry, candles, sl, tp)
 
+        if not outcome and tm is not None and (not entry.get("smooth") or entry.get("kept_original")):
+            # PROFIT-LOCK TIP (advice only): the stop is still the original one, so suggest a safer stop once the profit is big enough for this market type
+            try:
+                if get_user_settings(entry.get("email", "")).get("profit_lock_tips", True):
+                    _bull = "BULLISH" in str(bias).upper()
+                    tip = tm.smart_lock_tip(sym, entry.get("entry"), sl, _bull, candles, _safe_dt(entry.get("time", "")),
+                                            lambda k: _safe_dt(str(k.get("time", "")).replace(" ", "T")), entry.get("lock_tip_r", 0.0))
+                    if tip:
+                        entry["lock_tip_r"] = tip["lock_r"]; dirty = True
+                        if entry.get("chat_id") and os.getenv("TELEGRAM_BOT_TOKEN"):
+                            telegram_post("sendMessage", {"chat_id": entry["chat_id"], "text": tm.lock_tip_message(sym, _bull, tip, eng.price_decimals(sym))})
+            except Exception as e: print(f"[LOCK TIP] {sym}: {e}", file=sys.stderr)
+
         shift = None
         if not outcome and tm is not None:
             try:
@@ -3478,7 +3515,10 @@ def cron_scan():
                         if sym in seen_analysis: seen_analysis[sym]["reason"] = f"SETUP FOUND but you already have {_cor} open - {sym} moves with it, so stacking them would double the same bet"
                         continue
                 ok, info = dispatch_signal_to_user(email, chat_id, sym, r, user_settings)
-                if ok: sent.append(f"{email}:{sym}"); week_events.append((email, "sent", f"{sym}|{datetime.utcnow().strftime('%Y%m%d%H%M')}"))
+                if ok:
+                    sent.append(f"{email}:{sym}"); week_events.append((email, "sent", f"{sym}|{datetime.utcnow().strftime('%Y%m%d%H%M')}"))
+                    try: contradiction_heads_up(email, chat_id, sym, r, user_settings)
+                    except Exception as e: print(f"[CONTRA] {sym}: {e}", file=sys.stderr)
                 else:
                     skipped.append(f"{email}:{sym} {info.get('error')}")
                     if info.get("over_risk"): week_events.append((email, "overrisk", f"{sym}|{_today_u}"))
