@@ -365,7 +365,7 @@ def maybe_send_pause_notice(email, chat_id, why):
 
 def get_user_settings(email):
     settings = load_json(SETTINGS_FILE, dict)
-    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False,"one_per_group":True,"smart_sizing":True,"profit_lock_tips":True}
+    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False,"one_per_group":True,"smart_sizing":True,"profit_lock_tips":True,"wave_test":True}
     s = settings.get(email, default)
     if email in settings and "smart_sizing" not in s: s["smart_sizing"] = False      # existing users keep their exact risk until they opt in
     for k,v in default.items():
@@ -580,7 +580,9 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
     entry = r.get('entry', 0)
     if not entry or float(entry) == 0:
         return False, {"error": "no entry price"}
-    if not is_test and get_daily_signal_count(email) >= MAX_SIGNALS_PER_DAY:
+    if r.get("wave"):       # WAVE TEST: always half the user's normal risk, no smart sizing, and it does not use up the daily signal cap
+        user_settings = {**user_settings, "risk_percent": round(float(user_settings.get("risk_percent", 1) or 1) * WAVE_RISK_MULT, 2), "smart_sizing": False}
+    if not is_test and not r.get("wave") and get_daily_signal_count(email) >= MAX_SIGNALS_PER_DAY:
         return False, {"error": "daily signal cap reached"}
 
     size_note = ""
@@ -598,6 +600,7 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
     # % at risk (see build_trade_plan), and the user decides (TOOK / SKIP).
     if lev_info.get('over_risk') and not is_test and not user_settings.get("allow_over_risk", False):
         # This trade would risk MORE than the user's risk % (even the smallest lot is too big for the stop) and they have not opted in to those.
+        if r.get("wave"): return False, {"error": "wave test skipped: even the smallest lot would risk more than the (halved) risk setting", "over_risk": True}   # a test is never forced on anyone, and no 'too wide' notice for it
         maybe_send_toowide_notice(email, chat_id, symbol, lev_info.get("actual_risk_pct"), acc, curr_sym, risk_percent)
         return False, {"error": f"skipped: would risk {lev_info.get('actual_risk_pct')}% (your setting is {risk_percent}%) - 'Trades bigger than my risk' is off", "over_risk": True}
     if lev_info.get('structural'): lot = lev_info['effective_lot']; rr = lev_info.get('rr', rr)
@@ -605,6 +608,7 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
     signal_id = generate_signal_id()
     smooth_on = bool(user_settings.get("smooth_mode")) and tm is not None
     footer = size_note
+    if r.get("wave"): footer += "\n\n" + WAVE_NOTE.format(kind=r["wave"])
     if r.get("learn_note"): footer += f"\n\n{r['learn_note']}"
     if r.get("fast"): footer += "\n\n⚡ FAST 1:1 TRADE: this setup has little room to a bigger target, so it aims for just 1R. Quicker and wins more often, but each win is smaller. It does not follow your reward-ratio setting."
     if smooth_on:
@@ -630,10 +634,10 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
         "sl": sl, "tp": tp, "risk_amt": risk_amt, "rr": rr,
         "currency": user_settings.get("currency","ZAR"), "mode": mode, "smooth": smooth_on,
         "sent_at": datetime.now().isoformat(),
-        "test": bool(is_test),
+        "test": bool(is_test), "wave": r.get("wave"),
     }
     save_json(PENDING_FILE, pending)
-    if not is_test: increment_daily_signal_count(email)
+    if not is_test and not r.get("wave"): increment_daily_signal_count(email)
     return True, {"signal_id": signal_id, "telegram": {"ok": True, "message_id": (res.get("result") or {}).get("message_id")}}
 
 def maybe_send_toowide_notice(email, chat_id, symbol, pct, acc, curr_sym, risk_percent=None):
@@ -655,6 +659,11 @@ def user_has_open_or_pending(email, symbol):
         return True
     return False
 
+WAVE_RISK_MULT = 0.5; WAVE_DAILY_MAX = 2; WAVE_RR = 3.0; WAVE_FILE = os.path.join(BASE_DIR, "wave_sent.json")
+WAVE_NOTE = ("🧪 WAVE TEST ({kind}) - NOT A NORMAL SIGNAL. While your earlier trade is still open, the bot is testing whether trading the market's small up-and-down waves "
+             "improves results. In back-testing these extra trades LOST money overall, so this is an EXPERIMENT: your risk is already halved, it does not count toward your daily signal limit, "
+             "and you can simply SKIP it. Results are tracked separately and the test is removed if it does not work. Take it only if you accept that risk.")
+
 CORR_GROUPS = [{"SPX500","US30","NAS100","GER40","UK100","FRA40","ESP35","ITA40","JPN225","AUS200"}]   # the US/world indices move together: in the backtest 66 of 118 index trades overlapped another one
 
 SMART_SIZE = {"XAUUSD": 1.5, "BTCUSD": 0.5}   # risk multiplier by pair, from the backtest edge per trade: gold +0.78R, SPX500/NAS100 +0.25R, US30 +0.06R, BTCUSD +0.07R (5-10x less than gold)
@@ -672,6 +681,47 @@ def correlated_open_trade(email, symbol):
     for v in load_json(TRACK_FILE, dict).values():
         if v.get("email") == email and v.get("symbol") in grp and v.get("symbol") != symbol: return v.get("symbol")
     return None
+
+def wave_test_check(email, chat_id, entry, sym, candles):
+    """WAVE TEST (experiment): while a user's trade is open, look on the 15-minute chart for a scalp WITH the open trade (re-entry on a pullback) or AGAINST it (a counter-wave),
+    using the Agent 45 scalp rules with the direction forced. Sent as a clearly labelled test at half risk, max WAVE_DAILY_MAX a day, outside the daily signal cap."""
+    if a45 is None or not chat_id or entry.get("wave") or tm is None: return 0
+    settings = get_user_settings(email)
+    if not settings.get("wave_test", True) or not user_session_open(settings): return 0
+    cs = [(i, float(k["open"]), float(k["high"]), float(k["low"]), float(k["close"]), 0.0) for i, k in enumerate(candles[:-1])]   # the newest candle may still be forming
+    if len(cs) < 100: return 0
+    bar = str(candles[-2].get("time", len(cs)))
+    ws = load_json(WAVE_FILE, dict); today = datetime.utcnow().strftime("%Y-%m-%d")
+    if ws.get("day") != today: ws = {"day": today, "count": {}, "sent": []}
+    if ws["count"].get(email, 0) >= WAVE_DAILY_MAX: return 0
+    D = 1 if "BULLISH" in str(entry.get("bias", "")).upper() else -1
+    cost = a45.cost_pct_for(sym, cs[-1][4]); p = dict(a45.P); p["rr"] = WAVE_RR; n = 0
+    for kind, side in (("WITH", D), ("AGAINST", -D)):
+        key = f"{email}|{sym}|{kind}|{bar}"
+        if key in ws["sent"] or ws["count"].get(email, 0) >= WAVE_DAILY_MAX: continue
+        row = a45.analyze(cs, cost, p, True, bias_override=side)
+        if not row or row.get("side") != side: continue
+        r = {"entry": row["entry"], "bias": "BULLISH" if side == 1 else "BEARISH", "score": 5, "structural": True, "stop_loss": row["sl"], "take_profit": row["tp"],
+             "tp_is_target": True, "confluence": f"WAVE TEST ({kind}): 15-minute scalp {'with' if kind == 'WITH' else 'against'} your open {sym} trade", "rationale": "", "wave": kind}
+        ok, info = dispatch_signal_to_user(email, chat_id, sym, r, settings)
+        ws["sent"].append(key); ws["sent"] = ws["sent"][-300:]
+        if ok: ws["count"][email] = ws["count"].get(email, 0) + 1; n += 1
+    save_json(WAVE_FILE, ws)
+    return n
+
+@app.route("/cron/wave-tests")
+def cron_wave_tests():
+    """Agent 35 wave-test results from the journal (only trades users actually took), split WITH / AGAINST the open trade."""
+    if request.args.get("secret") != os.getenv("CRON_SECRET"): return jsonify({"error": "bad secret"}), 403
+    rows = [x for x in load_json(JOURNAL_FILE, list) if x.get("wave") and x.get("status") in ("WIN", "LOSS", "BE", "LOCKED")]
+    out = {}
+    for kind in ("WITH", "AGAINST"):
+        rs = [x for x in rows if x.get("wave") == kind]; rv = [x.get("wave_r") for x in rs if x.get("wave_r") is not None]
+        out[kind] = {"trades": len(rs), "won": sum(1 for x in rs if x["status"] in ("WIN", "LOCKED")), "lost": sum(1 for x in rs if x["status"] == "LOSS"), "break_even": sum(1 for x in rs if x["status"] == "BE"),
+                     "net_R": round(sum(rv), 2) if rv else None, "avg_R": round(sum(rv) / len(rv), 2) if rv else None}
+    enough = min(out["WITH"]["trades"], out["AGAINST"]["trades"]) >= 30
+    return jsonify({"ok": True, "results": out, "verdict": "judge each kind once it has 30+ taken trades" if not enough else "compare avg_R: keep a kind only if it is clearly positive",
+                    "backtest_reference": "WITH the open trade -39R over 649 trades (gold alone +15R over 60); AGAINST -43R over 540 trades"})
 
 def contradiction_heads_up(email, chat_id, sym, r, settings):
     """A new signal was just sent. If it leans the opposite way (on a shared currency) from one of this user's OPEN trades that is in profit,
@@ -976,6 +1026,7 @@ def send_telegram_pro(chat_id, signal_id, symbol, score, bias, entry, sl, tp, sl
     try: risk_pct_shown = round(float(risk_amt)/float(account_size)*100, 2) if lev_info.get("structural") else risk_percent
     except Exception: risk_pct_shown = risk_percent
     text=f"{mode_emoji} {symbol} {signal_type} | {score}/10 {strength} | {mode_name.upper()}\n\n📊 {currency_symbol}{account_size} Lot {lot_size} Lev {leverage}{lev_note}\n💰 Entry: {entry_fmt}\n🛑 SL: {sl_fmt} ({sl_dist})\n🎯 TP: {tp_fmt} ({tp_dist})\n📊 RR 1:{rr} | Risk {currency_symbol}{risk_amt:.2f} ({risk_pct_shown}%){rationale_line}\n\n🔍 {confluence_text}{footer}\n\n⏰ {sast_now}"
+    if str(confluence_text).startswith("WAVE TEST"): text = text.replace(f"| {score}/10 {strength} | {mode_name.upper()}", "| 🧪 WAVE TEST - NOT A NORMAL SIGNAL", 1)
     text += f"\n\n⏱ Tap TOOK ENTRY within {TOOK_WINDOW_MINUTES} minutes. You are entered at the live market price at that moment - the stop loss and take profit stay as shown above."
     keyboard={"inline_keyboard": [[{"text":"✅ TOOK ENTRY","callback_data":f"TOOK_{signal_id}"},{"text":"❌ SKIP","callback_data":f"SKIP_{signal_id}"}],[{"text":"📊 Journal","url":"https://agent-35-trading-bot.onrender.com/journal"}]]}
     res = telegram_post("sendMessage", {"chat_id":chat_id,"text":text,"reply_markup":keyboard})
@@ -1265,7 +1316,7 @@ def settings_page():
     if not session.get("user"): return redirect("/login")
     email=session.get("user"); is_admin=email=="admin@agent35.com"
     if request.method=="POST":
-        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","one_per_group":request.form.get("one_per_group")!="no","smart_sizing":request.form.get("smart_sizing")=="yes","profit_lock_tips":request.form.get("profit_lock_tips")!="no","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
+        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","one_per_group":request.form.get("one_per_group")!="no","smart_sizing":request.form.get("smart_sizing")=="yes","profit_lock_tips":request.form.get("profit_lock_tips")!="no","wave_test":request.form.get("wave_test")!="no","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
         save_user_settings(email,new_settings)
         return redirect("/dashboard")
     s=get_user_settings(email)
@@ -1295,6 +1346,7 @@ def settings_page():
 <div class='card'><div class='card-title'>Fast 1:1 trades</div><select name='fast_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚡ On - also send quick 1:1 trades</option><option value='no' {'selected' if not s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚪ Off - only trades that reach my reward ratio</option></select></div>
 <div class='card'><div class='card-title'>Market-shift alert - close before a reversal</div><select name='shift_guard' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('shift_guard',True) else ''}>🛡️ On - warn me to close when the market turns</option><option value='no' {'selected' if not s.get('shift_guard',True) else ''}>⚪ Off - I only close at TP/SL</option></select></div>
 <div class='card'><div class='card-title'>Profit-lock tips &amp; contradiction heads-ups</div><select name='profit_lock_tips' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('profit_lock_tips',True) else ''}>💡 On - suggest a safer stop when a trade is well in profit, and warn me when a new signal leans against an open profitable trade</option><option value='no' {'selected' if not s.get('profit_lock_tips',True) else ''}>⚪ Off - no tips (suggestions only, the bot never moves anything)</option></select></div>
+<div class='card'><div class='card-title'>🧪 Wave test signals</div><select name='wave_test' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('wave_test',True) else ''}>🧪 On - while a trade is open, send up to 2 labelled TEST trades a day (with or against it) at half risk, to learn whether trading the market's waves helps</option><option value='no' {'selected' if not s.get('wave_test',True) else ''}>⚪ Off - normal signals only</option></select></div>
 <div class='card'><div class='card-title'>Smooth mode - protect your profits</div><select name='smooth_mode' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('smooth_mode',False) else ''}>⚪ Off - I manage my own stop</option><option value='yes' {'selected' if s.get('smooth_mode',False) else ''}>🔒 On - tell me when to move my stop</option></select></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Watchlist (up to {MAX_SYMBOLS_PER_USER}) - <span id='symcount' style='color:#10b981'></span></div><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:6px;max-height:380px;overflow-y:auto;margin-top:10px;padding-right:4px'>{symbols_html}</div></div>
 {sym_js}
@@ -1894,7 +1946,8 @@ def close_tracked_trade(email, signal_id, close_price=None, auto=False):
     journal = load_json(JOURNAL_FILE, list)
     journal.append({"time": now.strftime("%m-%d %H:%M"), "symbol": sym, "status": label, "result": result, "pnl": pnl,
                     "entry": entry.get("entry"), "sl": entry.get("sl"), "tp": entry.get("tp"), "close_price": close_price, "r": round(r, 2),
-                    "manual_close": True, "date": now.strftime("%Y-%m-%d"), "currency": entry.get("currency", "ZAR"), "email": email})
+                    "manual_close": True, "date": now.strftime("%Y-%m-%d"), "currency": entry.get("currency", "ZAR"), "email": email,
+                    **({"wave": entry.get("wave"), "wave_r": round(r, 2)} if entry.get("wave") else {})})
     save_json(JOURNAL_FILE, _trim_journal(journal))
     tracked.pop(signal_id, None); save_json(TRACK_FILE, tracked)
     curr = get_currency_symbol(entry.get("currency", "ZAR"))
@@ -2221,12 +2274,12 @@ def telegram_webhook():
                         "time": datetime.now().isoformat(), "bias": entry["bias"], "entry": live["entry"],
                         "sl": entry["sl"], "tp": entry["tp"], "risk_amt": live["risk_amt"], "rr": live["rr"],
                         "score": entry["score"], "currency": entry["currency"], "mode": entry["mode"], "smooth": bool(entry.get("smooth")),
-                        "signal_entry": sig_px,
+                        "signal_entry": sig_px, "wave": entry.get("wave"),
                     }
                     save_json(TRACK_FILE, tracked)
                     dp_ = eng.price_decimals(entry["symbol"]); curr_ = get_currency_symbol(entry.get("currency", "ZAR"))
                     journal=load_json(JOURNAL_FILE, list)
-                    journal.append({"time":datetime.now().strftime("%m-%d %H:%M"),"symbol":entry["symbol"],"status":"TOOK","result":f"Taken by {user_name} {entry['mode']} Score {entry['score']}/10 @ live {live['entry']:.{dp_}f} (signal {float(sig_px):.{dp_}f})","pnl":0,"entry":live["entry"],"sl":entry["sl"],"tp":entry["tp"],"date":datetime.now().strftime("%Y-%m-%d"),"currency":entry.get("currency","ZAR"),"email":entry.get("email")})
+                    journal.append({"time":datetime.now().strftime("%m-%d %H:%M"),"symbol":entry["symbol"],"status":"TOOK","result":f"Taken by {user_name} {entry['mode']} Score {entry['score']}/10 @ live {live['entry']:.{dp_}f} (signal {float(sig_px):.{dp_}f})","pnl":0,"entry":live["entry"],"sl":entry["sl"],"tp":entry["tp"],"date":datetime.now().strftime("%Y-%m-%d"),"currency":entry.get("currency","ZAR"),"email":entry.get("email"),"wave":entry.get("wave")})
                     save_json(JOURNAL_FILE, _trim_journal(journal))
                     text=(f"✅ TOOK {entry['symbol']} at {('the LIVE price ' + format(live['entry'], '.'+str(dp_)+'f') + ' (signal said ' + format(float(sig_px), '.'+str(dp_)+'f') + ')') if live['used_live'] else ('the signal price ' + format(live['entry'], '.'+str(dp_)+'f') + ' (live price unavailable right now)')}.\n"
                           f"Stop loss {float(entry['sl']):.{dp_}f} and take profit {float(entry['tp']):.{dp_}f} are unchanged.\n"
@@ -2748,7 +2801,7 @@ def cron_track_check():
         24 credits/day per pair instead of 96, so several open week-long trades can't starve the scanner). Each set is
         fetched at most once per bar."""
         if young.get(sym, 0) >= 24: iv, n = "1h", int(min(5000, need.get(sym, 24) + 6))
-        else:                        iv, n = "15min", int(min(5000, max(30, need.get(sym, 24) * 4 + 8)))
+        else:                        iv, n = "15min", int(min(5000, max(130, need.get(sym, 24) * 4 + 8)))     # at least 130: the wave test needs the history
         hit = _TRACK_CANDLES.get((sym, iv)); now_ts = time.time()
         if hit and hit[2] >= n and td_cache_fresh(iv, hit[0], now_ts): return hit[1]
         got = eng.get_values(sym, iv, n)[0]
@@ -2803,6 +2856,10 @@ def cron_track_check():
                             telegram_post("sendMessage", {"chat_id": entry["chat_id"], "text": tm.lock_tip_message(sym, _bull, tip, eng.price_decimals(sym))})
             except Exception as e: print(f"[LOCK TIP] {sym}: {e}", file=sys.stderr)
 
+        if not outcome and young.get(sym, 99) < 24:
+            try: wave_test_check(entry.get("email", ""), entry.get("chat_id"), entry, sym, candles)
+            except Exception as e: print(f"[WAVE] {sym}: {e}", file=sys.stderr)
+
         shift = None
         if not outcome and tm is not None:
             try:
@@ -2843,6 +2900,7 @@ def cron_track_check():
                 "pnl": pnl, "entry": entry.get("entry"), "sl": sl, "tp": tp,
                 "date": now.strftime("%Y-%m-%d"), "currency": entry.get("currency","ZAR"),
                 "email": entry.get("email"),
+                **({"wave": entry.get("wave"), "wave_r": round(pnl / risk_amt, 2) if risk_amt else None} if entry.get("wave") else {}),
             })
             save_json(JOURNAL_FILE, _trim_journal(journal))
             if outcome in ("BE", "LOCKED") and entry.get("smooth"):
