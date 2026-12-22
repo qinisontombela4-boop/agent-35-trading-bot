@@ -94,7 +94,7 @@ MAX_JOURNAL = 4000
 SESSION_HOURS_UTC = {"Asia": (0, 9), "London": (8, 17), "New York": (13, 22)}     # identical to Agent 35
 ALL_SESSIONS = list(SESSION_HOURS_UTC)
 # smooth (move-to-breakeven / lock profit) is OFF by default: on 3 months of gold M1 it cut the scalp edge from +11.1R to +3.9R (81 vs 86 trades); users can still switch it on
-DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD", "USDJPY"], "max_per_day": 20, "sessions": list(ALL_SESSIONS), "smooth": False}
+DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD", "USDJPY"], "max_per_day": 20, "sessions": list(ALL_SESSIONS), "smooth": False, "wave_test": True}
 
 
 def session_ok(us, now):
@@ -157,7 +157,7 @@ def htf_bias(ts, closes, p):
     return out
 
 
-def analyze(candles, cost_pct, p=None, only_last=True):
+def analyze(candles, cost_pct, p=None, only_last=True, bias_override=None):
     """candles: list of (t_epoch_s, open, high, low, close, volume), oldest first, closed candles only.
     Returns one dict per candle (or just the last): side (+1 buy, -1 sell, 0 none), entry, sl, tp, risk."""
     p = p or P
@@ -168,6 +168,7 @@ def analyze(candles, cost_pct, p=None, only_last=True):
     ef, es = ema(c, p["ema_fast"]), ema(c, p["ema_slow"])
     a, r = atr(h, l, c, p["atr_len"]), rsi(c, p["rsi_len"])
     bias = htf_bias(ts, c, p)
+    if bias_override in (1, -1): bias = [bias_override] * N        # wave test: pretend the 5-minute bias points the other way
     lb, sb = p["pullback_lookback"], p["swing_bars"]
     tl = [1 if l[i] <= es[i] + p["pullback_atr"] * a[i] else 0 for i in range(N)]
     ts_ = [1 if h[i] >= es[i] - p["pullback_atr"] * a[i] else 0 for i in range(N)]
@@ -404,10 +405,13 @@ def fp(x):
     return f"{x:,.2f}" if x >= 100 else (f"{x:.3f}" if x >= 10 else f"{x:.5f}")
 
 
+WAVE_LINE = ("🧪 WAVE TEST - NOT A NORMAL SIGNAL: this scalp goes AGAINST the 5-minute trend, to see whether trading the market's small up-and-down waves improves results. "
+             "In back-testing this kind of trade LOST money, so treat it as an experiment: risk is already halved, and you can SKIP it with no impact on your normal signals. Results are tracked separately and the test is removed if it does not work.")
+WAVE_TEST_DAILY_MAX = 2
 TAG_LINE = "🧪 Test tag: price is inside a live 1-minute order block. We are tracking whether tagged signals do better. It does not change the signal."
 
 
-def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.0, tag=False):
+def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.0, tag=False, wave=False):
     pct = lambda x: abs(x - entry) / entry * 100
     units = balance * risk_pct / 100 / risk
     cs = sc.get("contract_size", 1.0)
@@ -415,7 +419,7 @@ def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.
     cost_r = entry * cost_pct / 100 / risk
     chase = entry + side * 0.25 * risk
     return "\n".join([
-        f"{'🟢 BUY' if side == 1 else '🔴 SELL'} {sc['name']}  ⚡ Agent 45 scalp (1m)",
+        f"{'🟢 BUY' if side == 1 else '🔴 SELL'} {sc['name']}  ⚡ Agent 45 scalp (1m)" + ("  🧪 WAVE TEST" if wave else ""),
         f"Entry (market): {fp(entry)}",
         f"Stop loss:  {fp(sl)}  (-{pct(sl):.3f}%)",
         f"Take profit: {fp(tp)}  (+{pct(tp):.3f}%)  = {abs(tp - entry) / risk:.1f}R",
@@ -423,7 +427,7 @@ def signal_message(sc, side, entry, sl, tp, risk, balance, risk_pct, cost_pct=0.
         f"Valid {SIGNAL_VALID_MIN} min. Skip if price is already {'above' if side == 1 else 'below'} {fp(chase)}.",
         f"Time exit: close at market after {P['max_hold_bars'] * TFM} min if neither level is hit.",
         f"Est. cost: {cost_r:.2f}R. Not an official signal - trade at your own risk.",
-    ] + ([TAG_LINE] if tag else []) + [
+    ] + ([WAVE_LINE] if wave else []) + ([TAG_LINE] if tag else []) + [
         f"⏱ Tap TOOK ENTRY within {SIGNAL_VALID_MIN} minutes to have Agent 45 track this trade for you.",
     ])
 
@@ -569,7 +573,7 @@ def _finish_taker(ctx, st, sid, t, email, tk, px, reason, ts, cost_pct):
     pnl = r * tk["balance"] * tk["risk_pct"] / 100.0
     ctx.send(tk["chat_id"], result_message(t["symbol"], side, fill, px, reason, r, pnl))
     _journal_add(ctx, [{"email": email, "sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(),
-                        "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "pnl": round(pnl, 2), "closed": datetime.fromtimestamp(ts, UTC).isoformat(), "tag": bool(t.get("tag"))}])
+                        "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "pnl": round(pnl, 2), "closed": datetime.fromtimestamp(ts, UTC).isoformat(), "tag": bool(t.get("tag")), "wave": bool(t.get("wave"))}])
     if reason in ("BE", "LOCK"):
         dn = st.setdefault("done", {})
         dn[f"{sid}|{email}"] = {"sid": sid, "email": email, "symbol": t["symbol"], "side": side, "fill": fill, "sl": sl, "tp": t["tp"], "bar_time": t["bar_time"], "cost_pct": cost_pct,
@@ -783,11 +787,11 @@ def scan(ctx, fetch=None, now=None, force=False):
                 px, reason = res
                 r = calc_r(side, fill, px, sl, cost_pct)
                 ts = bts
-                guard.record(ts, r)
+                if not t.get("wave"): guard.record(ts, r)            # wave tests never count toward the daily-loss / loss-streak pause
                 for em_, tk_ in list(t["takers"].items()):          # anyone still holding (should be nobody) leaves with the signal
                     _finish_taker(ctx, st, sid, t, em_, tk_, px, reason, ts, cost_pct)
                 sl_log = st.setdefault("signal_log", [])
-                sl_log.append({"sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(), "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "tag": bool(t.get("tag"))})
+                sl_log.append({"sid": sid, "symbol": t["symbol"], "side": side, "time": datetime.fromtimestamp(t["bar_time"], UTC).isoformat(), "fill": fill, "exit": px, "reason": reason, "r": round(r, 3), "tag": bool(t.get("tag")), "wave": bool(t.get("wave"))})
                 del sl_log[:-500]
                 st.setdefault("last_exit", {})[t["symbol"]] = ts
                 openp.pop(sid); info["closed"] += 1; done = True
@@ -809,6 +813,14 @@ def scan(ctx, fetch=None, now=None, force=False):
         if not cs or len(cs) < 250 or any(o["symbol"] == n for o in openp.values()): continue
         sc = SYM[n]; cost_pct = cost_pct_for(n, cs[-1][4])
         row = analyze(cs, cost_pct)
+        wave = False                                   # WAVE TEST: no normal signal -> look for a scalp AGAINST the 5-minute trend (labelled, half risk, tracked separately)
+        if row and row["side"] == 0:
+            try:
+                cb = htf_bias([x[0] for x in cs], [x[4] for x in cs], P)[-1]
+                if cb:
+                    crow = analyze(cs, cost_pct, P, bias_override=-cb)
+                    if crow and crow["side"] == -cb: row = crow; wave = True
+            except Exception as e: info.setdefault("wave_error", str(e)[:80])
         if not row or row["side"] == 0: continue
         bar = row["time"]
         if st.setdefault("last_bar", {}).get(n) == bar: continue           # already handled this candle
@@ -822,18 +834,23 @@ def scan(ctx, fetch=None, now=None, force=False):
         if _TAGS is not None:
             try: tag = bool(_TAGS.a45_in_order_block(cs, row["side"], row["entry"], row["risk"]))
             except Exception as e: info.setdefault("tag_error", str(e)[:80])
+        wcounts = st.setdefault("wave_sent", {}).setdefault(day, {})
+        for k_ in [k_ for k_ in st["wave_sent"] if k_ != day]: st["wave_sent"].pop(k_)
         for email, cid, us in users:
             if n not in us["symbols"] or counts.get(email, 0) >= us["max_per_day"] or not session_ok(us, now): continue
+            if wave and (not us.get("wave_test", True) or wcounts.get(email, 0) >= WAVE_TEST_DAILY_MAX): continue
             sid = f"{n}-{bar}"
-            msg = signal_message(sc, row["side"], row["entry"], row["sl"], row["tp"], row["risk"], us["balance"], us["risk_pct"], cost_pct, tag)
+            rp = us["risk_pct"] * 0.5 if wave else us["risk_pct"]          # wave tests always run at half the user's normal risk
+            msg = signal_message(sc, row["side"], row["entry"], row["sl"], row["tp"], row["risk"], us["balance"], rp, cost_pct, tag, wave)
             if ctx.send(cid, msg, signal_buttons(sid)):
                 counts[email] = counts.get(email, 0) + 1
-                rcs.append({"email": email, "chat_id": cid, "balance": us["balance"], "risk_pct": us["risk_pct"], "smooth": us["smooth"]})
+                if wave: wcounts[email] = wcounts.get(email, 0) + 1
+                rcs.append({"email": email, "chat_id": cid, "balance": us["balance"], "risk_pct": rp, "smooth": us["smooth"]})
         st["last_bar"][n] = bar
         if rcs:
             sid = f"{n}-{bar}"
             openp[sid] = {"symbol": n, "side": row["side"], "bar_time": bar, "entry": row["entry"], "sl": row["sl"], "tp": row["tp"], "risk": row["risk"],
-                          "fill": None, "bars_held": 0, "cost_pct": cost_pct, "recipients": rcs, "takers": {}, "created": now, "tag": tag}
+                          "fill": None, "bars_held": 0, "cost_pct": cost_pct, "recipients": rcs, "takers": {}, "created": now, "tag": tag, "wave": wave}
             info["signals"] += 1
             st["last_signal"] = {"symbol": n, "side": row["side"], "at": datetime.fromtimestamp(now, UTC).isoformat(), "sent_to": len(rcs)}
     st["guard"] = guard.to_dict()
@@ -890,6 +907,19 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
             "tagged signals are doing better" if (a["avg_R"] or 0) > (b["avg_R"] or 0) + 0.1 else "no clear difference - consider removing the tag")
         return jsonify({"ok": True, "tag": "inside a live 1-minute order block", "tagged": a, "untagged": b, "verdict": verdict,
                         "backtest_reference": "tagged +0.48R vs untagged +0.01R per signal (gold + USDJPY, Aug-Dec 2026, 118 signals)"})
+
+    @app.route("/cron/a45-wave")
+    def cron_a45_wave():
+        """Wave test results: signals sent AGAINST the 5-minute trend vs normal signals (signal level, plain stop/target)."""
+        if not cron_secret_ok(): return jsonify({"error": "bad secret"}), 403
+        st = ctx.load_json(ctx.STATE, dict) or {}
+        rows = [x for x in (st.get("signal_log") or []) if "wave" in x]
+        def agg(rs):
+            n = len(rs); w = sum(1 for x in rs if x["r"] >= 0.1); b = sum(1 for x in rs if abs(x["r"]) < 0.1); net = sum(x["r"] for x in rs)
+            return {"signals": n, "won": w, "break_even": b, "lost": n - w - b, "win_pct": round(100.0 * w / n, 1) if n else None, "net_R": round(net, 2), "avg_R": round(net / n, 3) if n else None}
+        a = agg([x for x in rows if x["wave"]]); b = agg([x for x in rows if not x["wave"]])
+        verdict = "not enough wave signals yet (aim for 30+)" if a["signals"] < 30 else ("wave tests are not worse than normal signals - keep testing" if (a["avg_R"] or 0) >= (b["avg_R"] or 0) - 0.05 and (a["avg_R"] or 0) > 0 else "wave tests are losing - remove them")
+        return jsonify({"ok": True, "wave_test": a, "normal": b, "verdict": verdict, "backtest_reference": "against-trend scalps -0.20R per trade (71 trades, gold/USDJPY/others, Aug-Dec 2026) vs +0.14R for normal signals"})
 
     @app.route("/cron/a45-status")
     def cron_a45_status():
@@ -1059,7 +1089,7 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
         if request.method == "POST" and not LOCKED:
             ns = {"enabled": request.form.get("enabled") == "yes", "balance": request.form.get("balance", 1000), "risk_pct": request.form.get("risk_pct", 1),
                   "max_per_day": request.form.get("max_per_day", 20), "symbols": [x for x in request.form.getlist("symbols") if x in SYM],
-                  "sessions": [x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS), "smooth": request.form.get("smooth") == "yes"}
+                  "sessions": [x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS), "smooth": request.form.get("smooth") == "yes", "wave_test": request.form.get("wave_test") != "no"}
             tmp = {**DEFAULT_SETTINGS, **ns}
             try: tmp["balance"] = max(10.0, float(tmp["balance"]))
             except (TypeError, ValueError): tmp["balance"] = 1000.0
@@ -1085,6 +1115,7 @@ def register(app, ctx, layout, alert, cron_secret_ok, is_logged_in):
 <div class='card' style='margin-top:12px'><div class='card-title'>Max scalp signals per day</div><input name='max_per_day' type='number' min='1' max='50' value='{us['max_per_day']}' style='{inp}'></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Pairs (up to {A45_MAX_SYMBOLS_PER_USER})</div><div style='display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:2px 10px'>{boxes}</div></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Sessions</div><div style='display:flex;flex-direction:column;gap:8px;margin-top:10px'>{"".join(f"<label style='display:flex;align-items:center;gap:8px;background:#0e0820;border:1px solid #2d1f52;padding:10px 12px;border-radius:10px;font-size:12px'><input type='checkbox' name='sessions' value='{nm}' {'checked' if nm in us['sessions'] else ''}> <b>{nm}</b> <span style='color:#7c6fa3'>{(SESSION_HOURS_UTC[nm][0]+2)%24:02d}:00-{(SESSION_HOURS_UTC[nm][1]+2)%24:02d}:00 SAST</span></label>" for nm in ALL_SESSIONS)}</div></div>
+<div class='card' style='margin-top:12px'><div class='card-title'>🧪 Wave test signals</div><select name='wave_test' style='{inp}'><option value='yes' {'selected' if us.get('wave_test', True) else ''}>🧪 On - send up to 2 labelled test scalps a day against the 5-minute trend (half risk)</option><option value='no' {'selected' if not us.get('wave_test', True) else ''}>⚪ Off - normal signals only</option></select></div>
 <div class='card' style='margin-top:12px'><div class='card-title'>Smooth mode</div><select name='smooth' style='{inp}'><option value='no' {'selected' if not us['smooth'] else ''}>⚪ Off (recommended)</option><option value='yes' {'selected' if us['smooth'] else ''}>🔒 On - tell me when to move my stop</option></select></div>
 <button type='submit' style='width:100%;padding:14px;border:0;border-radius:12px;background:linear-gradient(135deg,var(--accent),var(--accent-2));color:white;font-weight:800;margin-top:12px'>Save Agent 45 settings</button></fieldset></form>
 <a href='/a45/test' style='display:block;text-align:center;padding:13px;border-radius:12px;border:1px solid #a855f7;color:#d8b4fe;text-decoration:none;font-weight:700;margin-top:12px'>🧪 Send me a test signal</a>
