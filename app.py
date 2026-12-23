@@ -190,15 +190,18 @@ CURRENCY_MAP = {"ZAR":{"symbol":"R","name":"Rand"},"USD":{"symbol":"$","name":"D
 # backend changed: Supabase when configured, local JSON files as a
 # fallback for local development without Supabase env vars set.
 
-JOURNAL_PER_USER = 100
+JOURNAL_RESULTS_PER_USER = 2000     # finished trades (WIN / LOSS / BE ...) kept per user
+JOURNAL_NOTES_PER_USER = 150        # "took it", "missed", "expired" lines kept per user (they are only context, and there are 2-3 of them per trade)
+_NOTE_STATUSES = ("TOOK", "MISS", "EXPIRED")
 def _trim_journal(journal):
-    """Keep each user's most recent JOURNAL_PER_USER entries. The old rule kept the last 500 entries of ALL users combined, so with ~100
-    users (hundreds of results a day) everyone's history was wiped within a day or two."""
-    if len(journal) <= JOURNAL_PER_USER: return journal
-    counts, keep = {}, []
+    """Keep each user's most recent finished trades, and a smaller number of the 'took / missed / expired' notes. The old rule kept only the last 100 rows of EVERYTHING per user,
+    so every new 'took it' line pushed an old finished trade out and the trade count on the dashboard went DOWN (48 -> 46)."""
+    rc, nc, keep = {}, {}, []
     for j in reversed(journal):
-        e = j.get("email") or "_"; counts[e] = counts.get(e, 0) + 1
-        if counts[e] <= JOURNAL_PER_USER: keep.append(j)
+        e = j.get("email") or "_"; note = j.get("status") in _NOTE_STATUSES
+        c, cap = (nc, JOURNAL_NOTES_PER_USER) if note else (rc, JOURNAL_RESULTS_PER_USER)
+        c[e] = c.get(e, 0) + 1
+        if c[e] <= cap: keep.append(j)
     keep.reverse(); return keep
 
 def _filename(p):
@@ -365,7 +368,7 @@ def maybe_send_pause_notice(email, chat_id, why):
 
 def get_user_settings(email):
     settings = load_json(SETTINGS_FILE, dict)
-    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False,"one_per_group":True,"smart_sizing":True,"profit_lock_tips":True,"wave_test":True}
+    default = {"account_size":142.0,"lot_size":0.01,"leverage":"1:500","sessions":list(ALL_SESSIONS),"symbols":DEFAULT_WATCHLIST[:MAX_SYMBOLS_PER_USER],"risk_percent":RECOMMENDED_RISK_PERCENT,"rr_ratio":2.0,"rr_v26":True,"pullback_v25":True,"trade_news":True,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":"ZAR","trading_mode":"regular","pullback_trades":True,"smooth_mode":False,"shift_guard":True,"fast_trades":eng.FAST_TRADES_DEFAULT,"allow_over_risk":False,"one_per_group":True,"smart_sizing":True,"profit_lock_tips":True,"halfway_prompt":True,"wave_test":True}
     s = settings.get(email, default)
     if email in settings and "smart_sizing" not in s: s["smart_sizing"] = False      # existing users keep their exact risk until they opt in
     for k,v in default.items():
@@ -570,6 +573,8 @@ def user_tracked_count(email):
 def generate_signal_id():
     return secrets.token_urlsafe(6)
 
+AUTOTRADE_HOOK = None      # set at the bottom of this file when autotrade.py is present
+
 def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=False):
     """Sends one signal to one user's Telegram, and stores a pending record
     so the webhook can find it again when they press a button. Returns
@@ -638,6 +643,9 @@ def dispatch_signal_to_user(email, chat_id, symbol, r, user_settings, is_test=Fa
     }
     save_json(PENDING_FILE, pending)
     if not is_test and not r.get("wave"): increment_daily_signal_count(email)
+    if not is_test and AUTOTRADE_HOOK:
+        try: AUTOTRADE_HOOK(email, "A35", signal_id, symbol, 1 if "BULL" in str(r.get("bias", "")).upper() else -1, float(entry), float(sl), float(tp), None, bool(r.get("wave")))
+        except Exception as _e: print(f"[AUTOTRADE] hook: {_e}", file=sys.stderr)
     return True, {"signal_id": signal_id, "telegram": {"ok": True, "message_id": (res.get("result") or {}).get("message_id")}}
 
 def maybe_send_toowide_notice(email, chat_id, symbol, pct, acc, curr_sym, risk_percent=None):
@@ -796,9 +804,13 @@ def calculate_pnl_stats(journal, to_ccy=None):
         result=j.get("result",""); pnl=j.get("pnl",0); date=j.get("date",today_str)
         if to_ccy: pnl=convert_amount(pnl, j.get("currency") or "ZAR", to_ccy)
         try:
-            if "WIN" in result.upper(): stats["wins"]+=1; stats["total_trades"]+=1
-            elif "LOSS" in result.upper(): stats["losses"]+=1; stats["total_trades"]+=1
-            elif "BE" in result.upper(): stats["be"]+=1; stats["total_trades"]+=1
+            stt = str(j.get("status") or "").upper()
+            if stt in ("WIN", "LOSS", "BE"): kind = stt                       # the status field is exact; matching "BE" inside the result TEXT also counted names like Robert/Gabe
+            elif stt in ("TOOK", "MISS", "EXPIRED"): kind = None
+            else: kind = "WIN" if "WIN" in result.upper() else ("LOSS" if "LOSS" in result.upper() else ("BE" if "BE" in result.upper() else None))
+            if kind == "WIN": stats["wins"]+=1; stats["total_trades"]+=1
+            elif kind == "LOSS": stats["losses"]+=1; stats["total_trades"]+=1
+            elif kind == "BE": stats["be"]+=1; stats["total_trades"]+=1
         except: pass
         try:
             stats["total_pnl"]+=float(pnl)
@@ -1183,7 +1195,7 @@ def pro_layout(content, active="Dashboard", is_admin=False):
     for s in ["Asia","London","New York"]:
         if s in active_sess: sess_html+=f"<span style='background:var(--accent);padding:3px 8px;border-radius:20px;font-size:9px;font-weight:800;color:white;margin-right:4px;animation:pulse 2s infinite'>● {s}</span>"
         else: sess_html+=f"<span style='background:#1e293b;border:1px solid #334155;padding:3px 8px;border-radius:20px;font-size:9px;color:#64748b;margin-right:4px'>{s}</span>"
-    tabs=[("Dashboard","📊"),("Journal","📓"),("All Signals","📡"),("News","🗓️"),("Settings","⚙️"),("Referral","👥"),("Plans","💳"),("Guide","📖")]
+    tabs=[("Dashboard","📊"),("Journal","📓"),("All Signals","📡"),("News","🗓️"),("Settings","⚙️"),("Auto-Trade","🔒"),("Referral","👥"),("Plans","💳"),("Guide","📖")]
     if is_admin: tabs.append(("Master","👑"))
     a45_mode = str(active).startswith("A45") or request.path.startswith("/a45")
     if a45_mode and not str(active).startswith("A45"): active = "A45 " + str(active)
@@ -1316,7 +1328,7 @@ def settings_page():
     if not session.get("user"): return redirect("/login")
     email=session.get("user"); is_admin=email=="admin@agent35.com"
     if request.method=="POST":
-        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","one_per_group":request.form.get("one_per_group")!="no","smart_sizing":request.form.get("smart_sizing")=="yes","profit_lock_tips":request.form.get("profit_lock_tips")!="no","wave_test":request.form.get("wave_test")!="no","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
+        new_settings={"account_size":float(request.form.get("account_size",142)),"lot_size":float(request.form.get("lot_size",0.01)),"leverage":request.form.get("leverage","1:500"),"risk_percent":max(0.1,min(float(request.form.get("risk_percent",1) or 1),MAX_RISK_PERCENT)),"rr_ratio":float(request.form.get("rr_ratio",2.0)),"rr_v26":True,"trade_news":True if request.form.get("trade_news")=="yes" else False,"spread_forex":0.7,"spread_gold":0.35,"spread_indices":2.0,"spread_crypto":10.0,"currency":request.form.get("currency","ZAR"),"trading_mode":("regular" if SCALP_LOCKED else request.form.get("trading_mode","regular")),"pullback_trades":request.form.get("pullback_trades")=="yes","pullback_v25":True,"smooth_mode":request.form.get("smooth_mode")=="yes","shift_guard":request.form.get("shift_guard")!="no","fast_trades":request.form.get("fast_trades")!="no","allow_over_risk":request.form.get("allow_over_risk")=="yes","one_per_group":request.form.get("one_per_group")!="no","smart_sizing":request.form.get("smart_sizing")=="yes","profit_lock_tips":request.form.get("profit_lock_tips")!="no","halfway_prompt":request.form.get("halfway_prompt")!="no","wave_test":request.form.get("wave_test")!="no","symbols":[x for x in request.form.getlist("symbols") if x in ALL_SYMBOLS][:MAX_SYMBOLS_PER_USER] or ALL_SYMBOLS[:MAX_SYMBOLS_PER_USER],"sessions":[x for x in request.form.getlist("sessions") if x in ALL_SESSIONS] or list(ALL_SESSIONS),"sessions_set":True}
         save_user_settings(email,new_settings)
         return redirect("/dashboard")
     s=get_user_settings(email)
@@ -1345,6 +1357,7 @@ def settings_page():
 <div class='card'><div class='card-title'>Smart position sizing</div><select name='smart_sizing' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('smart_sizing',False) else ''}>📐 On - gold risks 1.5x your setting (max 3%), BTCUSD half</option><option value='no' {'selected' if not s.get('smart_sizing',False) else ''}>⚪ Off - the same risk % on every pair</option></select></div>
 <div class='card'><div class='card-title'>Fast 1:1 trades</div><select name='fast_trades' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚡ On - also send quick 1:1 trades</option><option value='no' {'selected' if not s.get('fast_trades',eng.FAST_TRADES_DEFAULT) else ''}>⚪ Off - only trades that reach my reward ratio</option></select></div>
 <div class='card'><div class='card-title'>Market-shift alert - close before a reversal</div><select name='shift_guard' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('shift_guard',True) else ''}>🛡️ On - warn me to close when the market turns</option><option value='no' {'selected' if not s.get('shift_guard',True) else ''}>⚪ Off - I only close at TP/SL</option></select></div>
+<div class='card'><div class='card-title'>Halfway check-in</div><select name='halfway_prompt' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('halfway_prompt',True) else ''}>🔔 On - when a trade is halfway to its target, ask me: close now or keep going</option><option value='no' {'selected' if not s.get('halfway_prompt',True) else ''}>⚪ Off - no halfway message</option></select></div>
 <div class='card'><div class='card-title'>Profit-lock tips &amp; contradiction heads-ups</div><select name='profit_lock_tips' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('profit_lock_tips',True) else ''}>💡 On - suggest a safer stop when a trade is well in profit, and warn me when a new signal leans against an open profitable trade</option><option value='no' {'selected' if not s.get('profit_lock_tips',True) else ''}>⚪ Off - no tips (suggestions only, the bot never moves anything)</option></select></div>
 <div class='card'><div class='card-title'>🧪 Wave test signals</div><select name='wave_test' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='yes' {'selected' if s.get('wave_test',True) else ''}>🧪 On - while a trade is open, send up to 2 labelled TEST trades a day (with or against it) at half risk, to learn whether trading the market's waves helps</option><option value='no' {'selected' if not s.get('wave_test',True) else ''}>⚪ Off - normal signals only</option></select></div>
 <div class='card'><div class='card-title'>Smooth mode - protect your profits</div><select name='smooth_mode' style='width:100%;padding:12px;margin-top:8px;border-radius:10px;background:#0b1220;color:white;border:1px solid #1e293b'><option value='no' {'selected' if not s.get('smooth_mode',False) else ''}>⚪ Off - I manage my own stop</option><option value='yes' {'selected' if s.get('smooth_mode',False) else ''}>🔒 On - tell me when to move my stop</option></select></div>
@@ -1803,6 +1816,14 @@ def plans_page():
 ✅ Lifetime updates<br>
 ✅ Priority support<br>
 </div><a href='/pay?plan=lifetime' style='display:block;background:linear-gradient(135deg,#f59e0b,#d97706);color:white;text-align:center;padding:12px;border-radius:12px;text-decoration:none;font-weight:800;margin-top:16px'>Choose Lifetime</a></div>
+<div class='card' style='border:1px solid #6366f155;background:linear-gradient(135deg,#12142b 0%,#151e32 100%);opacity:0.95'><div style='display:flex;justify-content:space-between;align-items:center'><h3 style='margin:0;font-size:16px'>🤖 Auto-Trade add-on</h3><span style='background:#6366f1;color:white;padding:4px 10px;border-radius:20px;font-size:10px;font-weight:800'>COMING SOON</span></div><div class='card-value' style='margin:12px 0;color:#a5b4fc'>$200 <span style='font-size:13px;color:#94a3b8;font-weight:500'>/ month</span></div><div style='font-size:12px;color:#94a3b8;line-height:1.6'>
+✅ Connect your MT5 account<br>
+✅ Agent 35 and Agent 45 trades placed for you<br>
+✅ Daily loss limit and profit target<br>
+✅ Split take-profits, trailing stop<br>
+✅ Pause and emergency stop buttons<br>
+<span style='color:#64748b'>Needs an active Yearly or Lifetime plan.</span>
+</div><div style='display:block;background:#1e293b;color:#94a3b8;text-align:center;padding:12px;border-radius:12px;font-weight:800;margin-top:16px;border:1px solid #334155'>🔒 Not open yet</div></div>
 </div>
 <div class='card' style='margin-top:14px'><h3 style='margin:0 0 8px;font-size:14px'>How to Pay - Capitec Business</h3><div style='background:#0b1220;padding:14px;border-radius:10px;border:1px solid #1e293b'><div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;font-size:12px'><div><div style='color:#64748b;font-size:10px'>BANK</div><div style='font-weight:700'>Capitec Business</div></div><div><div style='color:#64748b;font-size:10px'>ACCOUNT NUMBER</div><div style='font-weight:700;font-family:monospace'>2586572676</div></div><div><div style='color:#64748b;font-size:10px'>REFERENCE</div><div style='font-weight:700'>A35-{'XXXX' if not email else email[:4].upper()}</div></div><div><div style='color:#64748b;font-size:10px'>AMOUNT</div><div style='font-weight:700;color:#10b981'>R500 Yearly or R5000 Lifetime</div></div></div></div></div>
 </div>"""
@@ -2315,6 +2336,13 @@ def telegram_webhook():
             try: text, extra_markup = a45.handle_callback(_a45_ctx, cb_data, chat_id, owner_email)
             except Exception as e:
                 print(f"[A45 CALLBACK] {e}", file=sys.stderr); text = "Something went wrong - please try again."
+        elif cb_data.startswith("HALFGO_"):
+            sid = cb_data.split("_", 1)[1]; trk = load_json(TRACK_FILE, dict); tr = trk.get(sid)
+            if not tr: text = "That trade is no longer open."
+            elif str(tr.get("chat_id")) != str(chat_id) or not owner_email or tr.get("email") != owner_email: text = "This trade isn't yours."
+            else:
+                tr["half_choice"] = "continue"; trk[sid] = tr; save_json(TRACK_FILE, trk)
+                text = f"▶️ Got it - {tr.get('symbol')} keeps running to the target {tr.get('tp')}. Use the Close button any time if you change your mind."
         elif cb_data.startswith("CLOSE_"):
             sid = cb_data.split("_", 1)[1]
             tr = load_json(TRACK_FILE, dict).get(sid)
@@ -2856,6 +2884,22 @@ def cron_track_check():
                             telegram_post("sendMessage", {"chat_id": entry["chat_id"], "text": tm.lock_tip_message(sym, _bull, tip, eng.price_decimals(sym))})
             except Exception as e: print(f"[LOCK TIP] {sym}: {e}", file=sys.stderr)
 
+        if not outcome and not entry.get("half_sent"):
+            # HALFWAY CHECK-IN: once price has travelled 50% of the way from entry to target, offer "close now" or "keep going" (one message per trade)
+            try:
+                if get_user_settings(entry.get("email", "")).get("halfway_prompt", True) and entry.get("chat_id") and os.getenv("TELEGRAM_BOT_TOKEN"):
+                    _e0 = float(entry.get("entry")); _bull = "BULLISH" in str(bias).upper(); _d = 1.0 if _bull else -1.0; _opened = _safe_dt(entry.get("time", ""))
+                    _after = [k for k in candles if _opened and _safe_dt(str(k.get("time", "")).replace(" ", "T")) and _safe_dt(str(k.get("time", "")).replace(" ", "T")) >= _opened]
+                    _peak = (max(float(k["high"]) for k in _after) if _bull else min(float(k["low"]) for k in _after)) if _after else lp
+                    _span = (tp - _e0) * _d; _risk = abs(_e0 - sl)
+                    if _span > 0 and (_peak - _e0) * _d >= 0.5 * _span:
+                        _dp = eng.price_decimals(sym); _cur_r = (lp - _e0) * _d / _risk if _risk else 0; _half = _e0 + _d * 0.5 * _span * 1.0
+                        entry["half_sent"] = True; dirty = True
+                        telegram_post("sendMessage", {"chat_id": entry["chat_id"], "text":
+                            f"🎯 HALFWAY - {sym} {'BUY' if _bull else 'SELL'}\nPrice has reached 50% of the way to your target (about {_half:.{_dp}f}). It is now at {lp:.{_dp}f} ({_cur_r:+.1f}R).\n\nWhat do you want to do?\n🔒 Close now - take the profit on the table, the trade is closed in your journal at the live price (close it on your broker too).\n▶️ Continue - keep it running to the target {tp:.{_dp}f}.\n\nYour call - neither choice is a recommendation.",
+                            "reply_markup": {"inline_keyboard": [[{"text": "🔒 Close now", "callback_data": f"CLOSE_{signal_id}"}, {"text": "▶️ Continue", "callback_data": f"HALFGO_{signal_id}"}]]}})
+            except Exception as e: print(f"[HALFWAY] {sym}: {e}", file=sys.stderr)
+
         if not outcome and young.get(sym, 99) < 24:
             try: wave_test_check(entry.get("email", ""), entry.get("chat_id"), entry, sym, candles)
             except Exception as e: print(f"[WAVE] {sym}: {e}", file=sys.stderr)
@@ -3125,7 +3169,7 @@ def _add_stat(b, cls, pnl_usd, r, sym):
     pr = b["pairs"].setdefault(sym, {"n": 0, "pnl_usd": 0.0}); pr["n"] += 1; pr["pnl_usd"] += pnl_usd
 
 def rollup_period_stats():
-    """Fold every user's journal rows into per-month totals (money kept in USD). The journals only keep each user's last 100 trades,
+    """Fold every user's journal rows into per-month totals (money kept in USD). The journals only keep each user's recent trades (2000 finished + 150 notes),
     so these totals are what the monthly and yearly reports are built from. A month's total is only replaced by a bigger count."""
     try:
         store = load_json(PERIOD_FILE, dict); changed = False
@@ -3819,6 +3863,19 @@ try:
     a45.register(app, _a45_ctx, pro_layout, alert, lambda: request.args.get("secret") == os.getenv("CRON_SECRET"), lambda: bool(session.get("user")))
 except Exception as _e:
     a45 = None; print(f"[STARTUP] agent45.py not loaded - Agent 45 mode disabled: {_e}", file=sys.stderr)
+
+# ================= AUTO-TRADE (demo-first MT5 auto-execution via MetaApi; see autotrade.py) =================
+try:
+    import autotrade as at
+    def _at_notify(email, text):
+        cid = get_user_chat_id(email)
+        if cid: telegram_post("sendMessage", {"chat_id": cid, "text": text}, timeout=5)
+    _at_ctx = at.Ctx(load_json, save_json, BASE_DIR, _at_notify)
+    at.register(app, _at_ctx, pro_layout, lambda: request.args.get("secret") == os.getenv("CRON_SECRET"))
+    AUTOTRADE_HOOK = lambda email, src, sid, sym, side, entry, sl, tp, lot, wave: at.on_signal(_at_ctx, email, src, sid, sym, side, entry, sl, tp, lot, wave)
+    if a45 is not None: a45.SIGNAL_HOOK = lambda email, sid, sym, side, entry, sl, tp, wave: AUTOTRADE_HOOK(email, "A45", sid, sym, side, entry, sl, tp, None, wave)
+except Exception as _e:
+    print(f"[STARTUP] autotrade.py not loaded - Auto-Trade disabled: {_e}", file=sys.stderr)
 
 if __name__=="__main__":
     app.run(host="0.0.0.0", port=10000)
