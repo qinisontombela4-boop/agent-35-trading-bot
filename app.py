@@ -2892,11 +2892,11 @@ def cron_track_check():
                     _after = [k for k in candles if _opened and _safe_dt(str(k.get("time", "")).replace(" ", "T")) and _safe_dt(str(k.get("time", "")).replace(" ", "T")) >= _opened]
                     _peak = (max(float(k["high"]) for k in _after) if _bull else min(float(k["low"]) for k in _after)) if _after else lp
                     _span = (tp - _e0) * _d; _risk = abs(_e0 - sl)
-                    if _span > 0 and (_peak - _e0) * _d >= 0.5 * _span:
+                    if _span > 0 and 0.5 * _span <= (lp - _e0) * _d < 0.9 * _span:      # fires only while price is CURRENTLY at 50% or more (and not almost at the target)
                         _dp = eng.price_decimals(sym); _cur_r = (lp - _e0) * _d / _risk if _risk else 0; _half = _e0 + _d * 0.5 * _span * 1.0
                         entry["half_sent"] = True; dirty = True
                         telegram_post("sendMessage", {"chat_id": entry["chat_id"], "text":
-                            f"🎯 HALFWAY - {sym} {'BUY' if _bull else 'SELL'}\nPrice has reached 50% of the way to your target (about {_half:.{_dp}f}). It is now at {lp:.{_dp}f} ({_cur_r:+.1f}R).\n\nWhat do you want to do?\n🔒 Close now - take the profit on the table, the trade is closed in your journal at the live price (close it on your broker too).\n▶️ Continue - keep it running to the target {tp:.{_dp}f}.\n\nYour call - neither choice is a recommendation.",
+                            f"🎯 HALFWAY - {sym} {'BUY' if _bull else 'SELL'}\nPrice is now {lp:.{_dp}f}: {(lp - _e0) * _d / _span * 100:.0f}% of the way to your target ({_cur_r:+.1f}R). Halfway is {_half:.{_dp}f}.\n\nWhat do you want to do?\n🔒 Close now - take the profit on the table, the trade is closed in your journal at the live price (close it on your broker too).\n▶️ Continue - keep it running to the target {tp:.{_dp}f}.\n\nYour call - neither choice is a recommendation.",
                             "reply_markup": {"inline_keyboard": [[{"text": "🔒 Close now", "callback_data": f"CLOSE_{signal_id}"}, {"text": "▶️ Continue", "callback_data": f"HALFGO_{signal_id}"}]]}})
             except Exception as e: print(f"[HALFWAY] {sym}: {e}", file=sys.stderr)
 
