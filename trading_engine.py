@@ -228,12 +228,16 @@ def cached_candles(symbol, interval):
     hit = _DATA_CACHE.get((symbol, interval))
     return list(hit[1]) if hit and hit[1] else []
 
+# Days (UTC, MM-DD) when forex, metals and indices are shut or barely trade: no signals on them (crypto still trades). Add more with the env var EXTRA_MARKET_HOLIDAYS, e.g. "12-26,12-31".
+MARKET_HOLIDAYS = {"12-25", "01-01"} | {x.strip() for x in os.environ.get("EXTRA_MARKET_HOLIDAYS", "").split(",") if x.strip()}
+
 def is_market_open(symbol, as_of=None):
     # BACKTEST SUPPORT: as_of lets a backtest ask "was the market open at
     # THIS simulated point in time" instead of always checking right now.
     now_utc = as_of or datetime.utcnow(); weekday = now_utc.weekday(); hour = now_utc.hour
     crypto = ["BTCUSD","ETHUSD","SOLUSD","BNBUSD","XRPUSD","ADAUSD","DOGEUSD","DOTUSD","AVAXUSD","LINKUSD","MATICUSD","LTCUSD"]
     if symbol in crypto: return True, ""
+    if now_utc.strftime("%m-%d") in MARKET_HOLIDAYS: return False, "Closed - public holiday (forex, gold and indices are barely trading)"
     if weekday==5: return False, "Closed - Saturday"
     if weekday==6 and hour<22: return False, "Closed - Sunday opens 22:00 UTC"
     if weekday==4 and hour>=22: return False, "Closed - Friday 22:00"
