@@ -696,6 +696,7 @@ def wave_test_check(email, chat_id, entry, sym, candles):
     if a45 is None or not chat_id or entry.get("wave") or tm is None: return 0
     settings = get_user_settings(email)
     if not settings.get("wave_test", True) or not user_session_open(settings): return 0
+    if not eng.is_market_open(sym)[0]: return 0
     cs = [(i, float(k["open"]), float(k["high"]), float(k["low"]), float(k["close"]), 0.0) for i, k in enumerate(candles[:-1])]   # the newest candle may still be forming
     if len(cs) < 100: return 0
     bar = str(candles[-2].get("time", len(cs)))
