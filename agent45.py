@@ -74,9 +74,16 @@ def cost_pct_for(name, price):
     return pips * pip / price * 100.0
 
 
+def _engine_holidays():
+    try:
+        import smc_trading_engine_v24 as _e; return _e.MARKET_HOLIDAYS
+    except Exception: return {"12-25", "01-01"}
+
+
 def market_open(name, now):
     if name[:3] in CRYPTO: return True
     d = datetime.fromtimestamp(now, UTC); wd = d.weekday(); h = d.hour + d.minute / 60.0
+    if d.strftime("%m-%d") in _engine_holidays(): return False          # public holiday: no scalps on forex/gold/indices (crypto still trades)
     if wd == 5 or (wd == 4 and h >= 22) or (wd == 6 and h < 22): return False
     return True
 
@@ -94,6 +101,7 @@ MAX_JOURNAL = 4000
 SESSION_HOURS_UTC = {"Asia": (0, 9), "London": (8, 17), "New York": (13, 22)}     # identical to Agent 35
 ALL_SESSIONS = list(SESSION_HOURS_UTC)
 # smooth (move-to-breakeven / lock profit) is OFF by default: on 3 months of gold M1 it cut the scalp edge from +11.1R to +3.9R (81 vs 86 trades); users can still switch it on
+SIGNAL_HOOK = None   # set by app.py: called after each delivered signal so Auto-Trade can place it
 DEFAULT_SETTINGS = {"enabled": False, "balance": 1000.0, "risk_pct": 1.0, "symbols": ["XAUUSD", "USDJPY"], "max_per_day": 20, "sessions": list(ALL_SESSIONS), "smooth": False, "wave_test": True}
 
 
@@ -846,6 +854,9 @@ def scan(ctx, fetch=None, now=None, force=False):
                 counts[email] = counts.get(email, 0) + 1
                 if wave: wcounts[email] = wcounts.get(email, 0) + 1
                 rcs.append({"email": email, "chat_id": cid, "balance": us["balance"], "risk_pct": rp, "smooth": us["smooth"]})
+                if SIGNAL_HOOK:                                  # Auto-Trade (autotrade.py): place it on the user's connected MT5 account if they switched that on
+                    try: SIGNAL_HOOK(email, sid, n, row["side"], row["entry"], row["sl"], row["tp"], wave)
+                    except Exception as e: info.setdefault("autotrade_error", str(e)[:80])
         st["last_bar"][n] = bar
         if rcs:
             sid = f"{n}-{bar}"
