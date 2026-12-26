@@ -74,16 +74,13 @@ def cost_pct_for(name, price):
     return pips * pip / price * 100.0
 
 
-def _engine_holidays():
-    try:
-        import smc_trading_engine_v24 as _e; return _e.MARKET_HOLIDAYS
-    except Exception: return {"12-25", "01-01"}
-
-
 def market_open(name, now):
     if name[:3] in CRYPTO: return True
     d = datetime.fromtimestamp(now, UTC); wd = d.weekday(); h = d.hour + d.minute / 60.0
-    if d.strftime("%m-%d") in _engine_holidays(): return False          # public holiday: no scalps on forex/gold/indices (crypto still trades)
+    try:
+        import market_holidays as _mh
+        if _mh.blocked(name, d.replace(tzinfo=None))[0]: return False     # bank holiday: no scalps on the affected forex/gold/indices (crypto still trades)
+    except ImportError: pass
     if wd == 5 or (wd == 4 and h >= 22) or (wd == 6 and h < 22): return False
     return True
 
