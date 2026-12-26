@@ -178,6 +178,8 @@ SHADOW_FILE = os.path.join(BASE_DIR, "shadow_trades.json")            # private 
 PAIR_STATS_FILE = os.path.join(BASE_DIR, "pair_stats.json")           # what the bot has learned per pair (resolved shadow results, in R)
 WEEKLOG_FILE = os.path.join(BASE_DIR, "weekly_log.json")              # per user, this week's sent signals and the setups the bot looked at but held back (for the Friday summary)
 SMOOTH_DONE_FILE = os.path.join(BASE_DIR, "smooth_resolved.json")      # trades the tracker closed at a moved stop (BE / locked profit): lets a late "I kept my original stop" tap correct the journal
+AUTO_DONE_FILE = os.path.join(BASE_DIR, "auto_done.json")     # recent auto-detected results, so "my trade is still open" can undo a false one
+REOPEN_LOG_FILE = os.path.join(BASE_DIR, "reopen_log.json")   # audit trail of every undo (shown in reviews so results stay honest)
 TG_LINK_FILE = os.path.join(BASE_DIR, "tg_link_tokens.json")          # one-tap Telegram link tokens (30 min, single use)
 
 ALL_SYMBOLS = ["EURUSD","GBPUSD","USDJPY","USDCHF","AUDUSD","USDCAD","NZDUSD","EURJPY","GBPJPY","EURGBP","AUDJPY","CADJPY","CHFJPY","EURCHF","GBPCHF","EURAUD","GBPAUD","EURCAD","GBPCAD","EURNZD","GBPNZD","AUDNZD","AUDCAD","NZDCAD","AUDCHF","NZDJPY","XAUUSD","XAGUSD","XTIUSD","XBRUSD","US30","NAS100","SPX500","GER40","UK100","FRA40","ESP35","ITA40","JPN225","AUS200","BTCUSD","ETHUSD","SOLUSD","BNBUSD","XRPUSD","ADAUSD","DOGEUSD","DOTUSD","AVAXUSD","LINKUSD","MATICUSD","LTCUSD"]
@@ -1830,6 +1832,19 @@ def plans_page():
 </div>"""
     return pro_layout(content,"Plans", is_admin=is_admin)
 
+@app.route("/holidays")
+def holidays_page():
+    """Public list of bank holidays when the bot does not trade the affected pairs (market_holidays.py)."""
+    is_admin = session.get("user") == "admin@agent35.com"
+    try:
+        import market_holidays as mh; rows = mh.upcoming(days=200)
+    except Exception: rows = []
+    tr = "".join(f"<tr><td style='padding:8px 6px;white-space:nowrap'>{d.strftime('%a %d %b %Y')}</td><td style='padding:8px 6px'>{n}</td><td style='padding:8px 6px;color:#94a3b8'>{w}</td><td style='padding:8px 6px;white-space:nowrap;color:#94a3b8'>{h}</td></tr>" for d, n, w, h in rows) or "<tr><td colspan=4 style='padding:12px'>No holidays loaded.</td></tr>"
+    content = f"""<div style='max-width:1000px;margin:0 auto;padding:14px'><h1 style='font-size:22px;font-weight:900;margin:0 0 6px'>Bank holidays - when the bot stays out</h1>
+<div style='font-size:13px;color:#94a3b8;line-height:1.6;margin-bottom:14px'>On days when banks are closed, forex, gold and indices trade thinly: spreads widen and prices spike, which can trigger stops that a normal market would not. On the days and hours below the bot sends no signals for the affected pairs, and a stop or target only counts once a candle closes beyond it. Crypto trades every day and is never paused. Times are UTC (South Africa is UTC+2).</div>
+<div class='card' style='overflow-x:auto'><table style='width:100%;border-collapse:collapse;font-size:13px'><tr style='text-align:left;color:#64748b;font-size:11px'><th style='padding:6px'>DATE</th><th style='padding:6px'>HOLIDAY</th><th style='padding:6px'>NOT TRADED</th><th style='padding:6px'>WHEN</th></tr>{tr}</table></div></div>"""
+    return pro_layout(content, "Holidays", is_admin=is_admin)
+
 @app.route("/guide")
 def guide_page():
     is_admin=session.get("user")=="admin@agent35.com"
@@ -1837,6 +1852,7 @@ def guide_page():
     content=f"""<div style='max-width:900px;margin:0 auto;padding:14px'>
 <h1 style='font-size:22px;font-weight:900;margin:0 0 16px'>User Guide</h1>
 <div style='display:grid;gap:12px'>
+{card("🏦 Bank holidays", "On days when banks are closed (Christmas, New Year, Good Friday and national bank holidays) the market is thin and prices spike, so the bot sends no signals on the affected pairs. Crypto is not affected. <a href=\"/holidays\" style=\"color:#10b981\">See the full list</a>.")}
 {card("🚀 Quick start", "1. <b>Link Telegram</b>: open the link page, press Start in the bot and paste your Chat ID.<br>2. <b>Settings</b>: account size, currency, risk 1%, reward 1:2.<br>3. <b>Watchlist</b>: XAUUSD, SPX500, NAS100, EURUSD, BTCUSD, US30.<br>4. <b>Agent 45</b> (top menu): switch it on, pick XAUUSD, risk 0.5% to 1%.<br>5. When a signal arrives, place the trade with the exact stop loss and take profit, then press <b>TOOK ENTRY</b>.")}
 {card("🎯 Agent 35 and ⚡ Agent 45", "<b>Agent 35</b>: Smart Money signals from the Daily, 1H, 15m and 5m charts. Trades last hours to days. Target 1:2. You have 3 hours to act. Each signal has a score out of 10: higher is stronger.<br><b>Agent 45</b>: fast gold scalps from the 1-minute chart. Trades last minutes to an hour. Target 3R. You have 3 minutes to act.")}
 {card("💰 Best settings for maximum profit", "<b>Agent 35</b>: risk 1%, reward 1:2, Pullback trades on, Smooth mode off, sessions London and New York, take every signal, leave Pair learning on.<br><b>Agent 45</b>: XAUUSD only, risk 0.5% to 1%, Smooth mode off, act within 3 minutes.<br>Keep total open risk under about 5% across both agents.")}
@@ -2182,6 +2198,31 @@ def _reopen_kept(sid, sd):
     except Exception as e:
         print(f"[REOPEN KEPT] {e}", file=sys.stderr); return "Something went wrong re-checking that trade - nothing was changed."
 
+def _reopen_auto(sid, chat_id, owner_email):
+    """The user says an auto-detected result (SL/TP/BE) is wrong because their real trade is still open (e.g. a holiday price spike in the data feed).
+    Remove that journal row, put the trade back under tracking, and ignore the candles that caused the false result. Every undo is logged."""
+    try:
+        ad = load_json(AUTO_DONE_FILE, dict); rec = ad.get(sid)
+        if not rec: return "I can't undo that one any more - it is too old, or it was already undone."
+        ent = dict(rec["entry"])
+        if str(ent.get("chat_id")) != str(chat_id) or not owner_email or rec.get("email") != owner_email: return "That trade isn't yours."
+        at = _safe_dt(rec.get("at", ""))
+        if at and (datetime.now() - at).total_seconds() > 72 * 3600: return "That result is more than 3 days old, so it can no longer be undone from here."
+        journal = load_json(JOURNAL_FILE, list); row = None
+        for j in reversed(journal):
+            if j.get("email") == owner_email and j.get("symbol") == rec.get("symbol") and j.get("time") == rec.get("jtime") and str(j.get("result", "")).startswith("Auto-detected"): row = j; break
+        if row is None: return "That result is no longer in your journal, so there is nothing to undo."
+        trk = load_json(TRACK_FILE, dict)
+        if sid in trk: return "That trade is already being tracked again."
+        journal.remove(row); save_json(JOURNAL_FILE, journal)
+        ent["ignore_before"] = datetime.now().strftime("%Y-%m-%dT%H:%M:%S"); ent["reopened"] = int(ent.get("reopened", 0) or 0) + 1; ent.pop("half_sent", None)
+        trk[sid] = ent; save_json(TRACK_FILE, trk)
+        ad.pop(sid, None); save_json(AUTO_DONE_FILE, ad)
+        lg = load_json(REOPEN_LOG_FILE, list); lg.append({"at": datetime.now().isoformat(), "email": owner_email, "symbol": rec.get("symbol"), "was": rec.get("outcome"), "pnl_removed": rec.get("pnl"), "row": row.get("result")}); save_json(REOPEN_LOG_FILE, lg[-500:])
+        return f"↩️ Done - {rec.get('symbol')} is open again and tracked on the same stop and target. The {rec.get('outcome')} ({rec.get('pnl'):+.2f}) was removed from your journal. This undo is logged."
+    except Exception as e:
+        print(f"[REOPEN AUTO] {e}", file=sys.stderr); return "Something went wrong - nothing was changed."
+
 @app.route("/telegram/webhook", methods=["POST"])
 def telegram_webhook():
     # FIXED: this endpoint had no authenticity check at all — anyone who
@@ -2337,6 +2378,8 @@ def telegram_webhook():
             try: text, extra_markup = a45.handle_callback(_a45_ctx, cb_data, chat_id, owner_email)
             except Exception as e:
                 print(f"[A45 CALLBACK] {e}", file=sys.stderr); text = "Something went wrong - please try again."
+        elif cb_data.startswith("STILLOPEN_"):
+            sid = cb_data.split("_", 1)[1]; text = _reopen_auto(sid, chat_id, owner_email)
         elif cb_data.startswith("HALFGO_"):
             sid = cb_data.split("_", 1)[1]; trk = load_json(TRACK_FILE, dict); tr = trk.get(sid)
             if not tr: text = "That trade is no longer open."
@@ -2776,6 +2819,9 @@ def cron_news_check():
 _HIT_TIME = {}   # id(entry) -> start time of the candle that touched SL/TP (so the journal can show when it really happened)
 _TRACK_CANDLES = {}   # symbol -> (fetched_at, candles, outputsize)
 
+try: import market_holidays as _mh
+except Exception: _mh = None
+
 def check_trade_outcome(entry, candles, sl, tp):
     """Scan EVERY 5m candle since the trade was taken and use each candle's HIGH/LOW (wicks count) - the old check
     only looked at the latest close, so a spike through TP that pulled back before the cron ran was missed.
@@ -2786,7 +2832,12 @@ def check_trade_outcome(entry, candles, sl, tp):
         kt = _safe_dt(str(k.get("time", "")).replace(" ", "T"))
         if opened and kt and kt < opened:      # candles that opened before the trade was taken
             continue
+        _ib = _safe_dt(entry.get("ignore_before", "")) if entry.get("ignore_before") else None
+        if _ib and kt and kt < _ib:            # user said the trade was still open: ignore the candles that caused the false result
+            continue
         hi, lo = k["high"], k["low"]
+        if kt and _mh is not None and _mh.blocked(entry.get("symbol", ""), kt)[0]:
+            hi = lo = k["close"]           # bank holiday: spreads blow up and feeds spike, so a wick alone does not count as a stop/target hit - the candle must CLOSE beyond the level
         hit_tp = hi >= tp if is_bull else lo <= tp
         hit_sl = lo <= sl if is_bull else hi >= sl
         if hit_sl: _HIT_TIME[id(entry)] = k.get("time"); return "LOSS", sl
@@ -2954,6 +3005,11 @@ def cron_track_check():
                     for k_ in sorted(sd, key=lambda k: sd[k].get("at", ""))[:-200]: sd.pop(k_, None)
                     save_json(SMOOTH_DONE_FILE, sd)
                 except Exception as e: print(f"[SMOOTH DONE] {e}", file=sys.stderr)
+            try:
+                ad = load_json(AUTO_DONE_FILE, dict); ad[signal_id] = {"entry": dict(entry), "jtime": now.strftime("%m-%d %H:%M"), "symbol": sym, "email": entry.get("email"), "outcome": j_status, "pnl": pnl, "at": now.isoformat()}
+                for k_ in sorted(ad, key=lambda k: ad[k].get("at", ""))[:-300]: ad.pop(k_, None)
+                save_json(AUTO_DONE_FILE, ad)
+            except Exception as e: print(f"[AUTO DONE] {e}", file=sys.stderr)
             del tracked[signal_id]; dirty = True
             resolved.append({"symbol": sym, "outcome": outcome, "pnl": pnl, "email": entry.get("email")})
             emoji = {"WIN": "✅", "LOCKED": "✅", "BE": "🟰"}.get(outcome, "❌")
@@ -2962,7 +3018,7 @@ def cron_track_check():
             if owner_chat:
                 bot=os.getenv("TELEGRAM_BOT_TOKEN")
                 if bot:
-                    try: requests.post(f"https://api.telegram.org/bot{bot}/sendMessage", json={"chat_id":owner_chat,"text":f"{emoji} {sym} {word} — closed @ {current}, PnL {pnl:+.2f}"}, timeout=10)
+                    try: requests.post(f"https://api.telegram.org/bot{bot}/sendMessage", json={"chat_id":owner_chat,"text":f"{emoji} {sym} {word} — closed @ {current}, PnL {pnl:+.2f}","reply_markup":{"inline_keyboard":[[{"text":"↩️ My trade is still open","callback_data":f"STILLOPEN_{signal_id}"}]]}}, timeout=10)
                     except Exception: pass
 
     if resolved or dirty:
