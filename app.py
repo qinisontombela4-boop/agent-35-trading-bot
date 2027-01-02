@@ -2961,7 +2961,7 @@ def cron_track_check():
             try:
                 if get_user_settings(entry.get("email", "")).get("shift_guard", True):
                     shift = tm.shift_check(entry.get("entry"), sl, tp, "BULLISH" in str(bias).upper(), candles, _safe_dt(entry.get("time", "")),
-                                           lambda k: _safe_dt(str(k.get("time", "")).replace(" ", "T")))
+                                           lambda k: _safe_dt(str(k.get("time", "")).replace(" ", "T")), sym)
             except Exception as e: print(f"[SHIFT] {sym}: {e}", file=sys.stderr)
         if shift:
             ok_, msg_, info_ = close_tracked_trade(entry.get("email"), signal_id, shift["price"], auto=True)
