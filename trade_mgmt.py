@@ -96,9 +96,14 @@ def stage_message(symbol, is_bull, entry, live_sl, trigger_r, lock_r, tp, dp):
 SHIFT_ARM_FRAC = 0.70
 SHIFT_MIN_ARM_R = 1.0
 SHIFT_GIVEBACK = 0.85
+# Per market type (arm = share of the way to the target the trade must have reached, give-back = share of the peak profit handed back before the alert).
+# Re-tested 1 Jan 2027 on 495 trades / 14 pairs: on FOREX an earlier alert (arm at 50% of target, alert after 60% give-back) added +18.6R against +7.0R for the old
+# setting and was positive in both halves of the data. On gold and indices ANY earlier alert cost profit (-12R to -15R: their winners often dip and still reach the target)
+# so they keep the late setting. Crypto gained too little from earlier to change.
+SHIFT_PROFILES = {"forex": (0.50, 0.60), "gold": (0.70, 0.85), "index": (0.70, 0.85), "crypto": (0.70, 0.85)}
 
 
-def shift_check(entry, sl, tp, is_bull, candles, opened, to_dt):
+def shift_check(entry, sl, tp, is_bull, candles, opened, to_dt, symbol=None):
     """Replay `candles` (oldest first, from `opened`). Returns None, or {"peak_r", "cur_r", "price"} when the guard fires on the
     latest candle's close. Call it only for a trade whose stop/target have NOT been hit."""
     entry, sl, tp = float(entry), float(sl), float(tp)
@@ -106,7 +111,8 @@ def shift_check(entry, sl, tp, is_bull, candles, opened, to_dt):
     if risk <= 0:
         return None
     d = 1.0 if is_bull else -1.0
-    arm = max(SHIFT_MIN_ARM_R, SHIFT_ARM_FRAC * abs(tp - entry) / risk)
+    frac, give = SHIFT_PROFILES.get(asset_class(symbol), (SHIFT_ARM_FRAC, SHIFT_GIVEBACK)) if symbol else (SHIFT_ARM_FRAC, SHIFT_GIVEBACK)
+    arm = max(SHIFT_MIN_ARM_R, frac * abs(tp - entry) / risk)
     peak, last = 0.0, None
     for k in candles:
         kt = to_dt(k)
@@ -118,7 +124,7 @@ def shift_check(entry, sl, tp, is_bull, candles, opened, to_dt):
     if last is None or peak < arm:
         return None
     close = float(last["close"]); cur = (close - entry) * d / risk
-    if cur <= peak * (1 - SHIFT_GIVEBACK):
+    if cur <= peak * (1 - give):
         return {"peak_r": round(peak, 2), "cur_r": round(cur, 2), "price": close}
     return None
 
@@ -126,11 +132,11 @@ def shift_check(entry, sl, tp, is_bull, candles, opened, to_dt):
 # ---------------------------------------------------------------------------------------------------------------------
 # SMART PROFIT-LOCK TIPS - advice only. For a trade whose stop is still the ORIGINAL one (Smooth mode off, or the user kept the original stop),
 # tell the trader when a profit is big enough that a tighter stop is worth considering. It never changes the journal or the stop.
-# Levels differ by market type. Backtest (495 trades, 14 pairs): a forced trailing lock cost profit on gold, indices and crypto (their winners often
+# Forex arm lowered from 1.5R to 1.0R on 1 Jan 2027 (forex-only re-test: +26.6R vs +19.8R, positive in both halves). Levels differ by market type. Backtest (495 trades, 14 pairs): a forced trailing lock cost profit on gold, indices and crypto (their winners often
 # pull back and still reach the target) and helped on forex, so those get a loose lock and forex a tighter one.
 #   (arm_R = profit at which the tip starts, give_back = share of the peak profit the suggested stop leaves room for)
 # ---------------------------------------------------------------------------------------------------------------------
-LOCK_PROFILES = {"forex": (1.5, 0.30), "gold": (2.0, 0.35), "index": (2.0, 0.35), "crypto": (2.0, 0.50)}
+LOCK_PROFILES = {"forex": (1.0, 0.30), "gold": (2.0, 0.35), "index": (2.0, 0.35), "crypto": (2.0, 0.50)}
 LOCK_MIN_STEP_R = 0.3        # a new tip is only sent when the suggested stop improves by at least this much
 _INDICES = ("SPX500", "US30", "NAS100", "GER40", "UK100", "FRA40", "ESP35", "ITA40", "JPN225", "AUS200", "USOIL", "UKOIL")
 _CRYPTO_T = ("BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "DOT", "AVAX", "LINK", "MATIC", "LTC")
